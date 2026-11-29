@@ -68,35 +68,29 @@ var (
 	errInit  error
 )
 
-// InitHomeServer 初始化 Homeserver.
-func InitHomeServer() error {
+// OpenHomeServer loads config, migrates Matrix tables, and returns a homeserver
+// that can sign federation requests. It does not start background workers.
+// InitHomeServer is what the running process uses; repair tools call this so a
+// one-shot backfill does not resume partial joins on its own.
+func OpenHomeServer() (*HomeServer, error) {
 	cfg := loadHSConfig()
-
 	if !cfg.Enabled {
-		return nil
+		return nil, nil
 	}
-
-	// 自动迁移数据库（必须在服务初始化之前，确保表存在）
 	if err := autoMigrate(); err != nil {
-		return fmt.Errorf("failed to migrate database: %w", err)
+		return nil, fmt.Errorf("failed to migrate database: %w", err)
 	}
-
-	// 加载或生成联邦密钥
 	keyStorage := NewKeyStorage()
-
 	privateKey, publicKey, keyID, err := keyStorage.LoadOrGenerateKey()
 	if err != nil {
-		return fmt.Errorf("failed to load or generate federation key: %w", err)
+		return nil, fmt.Errorf("failed to load or generate federation key: %w", err)
 	}
-
 	hs := &HomeServer{
 		Config:     cfg,
 		privateKey: privateKey,
 		publicKey:  publicKey,
 		keyID:      keyID,
 	}
-
-	// 初始化服务
 	hs.Auth = NewAuthService(hs)
 	hs.Room = NewRoomService(hs)
 	hs.Event = NewEventService(hs)
@@ -119,12 +113,18 @@ func InitHomeServer() error {
 	hs.Admin = NewAdminService(hs)
 	hs.UserSearch = NewUserSearchService(hs)
 	hs.WellKnown = NewWellKnownService(hs)
+	return hs, nil
+}
 
+// InitHomeServer 初始化 Homeserver.
+func InitHomeServer() error {
+	hs, err := OpenHomeServer()
+	if err != nil || hs == nil {
+		return err
+	}
 	GlobalHS = hs
-
 	// Finish any room join whose state was still being stored at last shutdown.
 	go hs.Room.ResumePartialStateJoins()
-
 	return nil
 }
 

@@ -9,9 +9,17 @@ import (
 	"gorm.io/gorm"
 )
 
-const historicalStateMaxDepth = 512
-const historicalStateMaxEvents = 10000
-const historicalStateMaxPredecessors = 20
+// historicalStateMaxEvents caps full PDUs materialized for one resolved state
+// set. It is not a cap on timeline length. historicalStateMaxWalk caps metadata
+// nodes examined while searching backward for a persisted snapshot. A stored
+// event records that snapshot, so the next resolution stops at its predecessor
+// instead of walking the gap again. Tests may lower these limits.
+var (
+	historicalStateMaxDepth        = 512
+	historicalStateMaxEvents       = 10000
+	historicalStateMaxPredecessors = 20
+	historicalStateMaxWalk         = 50000
+)
 
 type historicalStateTuple struct{ eventType, stateKey string }
 type historicalStateRecord struct {
@@ -28,12 +36,17 @@ type historicalStateReader struct {
 	// absent lists event IDs a caller already proved are not stored; load
 	// answers them without a query.
 	absent map[string]bool
+	// roomLights is a per-resolution cache of metadata rows. Nil means it has
+	// not been loaded; an empty map means the room was too large to preload.
+	roomLights map[string]*histNode
 }
 
 // stateBeforePDU returns the historical state immediately before p. A persisted
-// snapshot is authoritative; otherwise each prev event contributes its own
-// historical state plus its state change. Neither current room state nor wall
-// clock timestamps can substitute for a missing part of the event DAG.
+// snapshot is authoritative. Otherwise the reader walks backward, using only
+// event metadata, until every branch hits a snapshot or the create event, then
+// replays state deltas. Full PDUs are materialized for the resolved state set,
+// not for every timeline event. Neither current room state nor wall clock
+// timestamps can substitute for a missing part of the event DAG.
 func stateBeforePDU(tx *gorm.DB, p gmsl.PDU) ([]gmsl.PDU, error) {
 	return stateBeforePDUHinted(tx, p, nil)
 }
@@ -145,49 +158,20 @@ func (r *historicalStateReader) stateBefore(p gmsl.PDU, depth int) ([]gmsl.PDU, 
 		r.before[id] = []gmsl.PDU{}
 		return r.before[id], nil
 	}
-	states := make([][]gmsl.PDU, 0, len(prevIDs))
 	seenPrev := map[string]bool{}
 	for _, prevID := range prevIDs {
 		if seenPrev[prevID] {
 			return nil, fmt.Errorf("duplicate predecessor %s", prevID)
 		}
 		seenPrev[prevID] = true
-		prev, err := r.load(prevID)
-		if err != nil {
-			return nil, err
-		}
-		before, err := r.stateBefore(prev.pdu, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		indexed := make(map[historicalStateTuple]gmsl.PDU, len(before)+1)
-		for _, state := range before {
-			indexed[historicalStateTuple{state.Type(), *state.StateKey()}] = state
-		}
-		if prev.pdu.StateKey() != nil {
-			indexed[historicalStateTuple{prev.pdu.Type(), *prev.pdu.StateKey()}] = prev.pdu
-		}
-		state := make([]gmsl.PDU, 0, len(indexed))
-		for _, event := range indexed {
-			state = append(state, event)
-		}
-		states = append(states, state)
-	}
-	var result []gmsl.PDU
-	if len(states) == 1 {
-		result = states[0]
-	} else {
-		auth, err := r.authChain(states)
-		if err != nil {
-			return nil, err
-		}
-		// Rejected events are never persisted as accepted DAG/state records.
-		result, err = gmsl.ResolveConflictsNew(r.version, states, auth, matrixUserIDForSender, func(string) bool { return false })
-		if err != nil {
-			return nil, fmt.Errorf("resolve historical state for %s: %w", id, err)
+		if prevID == id {
+			return nil, fmt.Errorf("cycle in historical event DAG at %s", id)
 		}
 	}
-	result, err = validateHistoricalState(result, p)
+	// Snapshot-first: metadata walk back to the nearest persisted snapshot,
+	// then replay only state deltas. Timeline length does not count toward
+	// historicalStateMaxEvents, and the walk is not recursive in depth.
+	result, err := r.snapshotFirst(p, prevIDs)
 	if err != nil {
 		return nil, err
 	}

@@ -22,6 +22,21 @@ func runMatrix(args ...string) cliResult {
 	return cliResult{out: out.String(), errOut: errOut.String(), err: err}
 }
 
+func TestMatrixFederationBackfillHelp(t *testing.T) {
+	var out, errOut bytes.Buffer
+	app := &cli.App{Name: "tootctl", Commands: []*cli.Command{MatrixCommand()}, Writer: &out, ErrWriter: &errOut,
+		ExitErrHandler: func(*cli.Context, error) {}}
+	err := app.Run([]string{"tootctl", "matrix", "federation-backfill", "--help"})
+	require.NoError(t, err)
+	help := out.String()
+	assert.Contains(t, help, "--room")
+	assert.Contains(t, help, "--event")
+	assert.Contains(t, help, "--server")
+	assert.Contains(t, help, "incomplete=false")
+	err = app.Run([]string{"tootctl", "matrix", "federation-backfill"})
+	require.Error(t, err)
+}
+
 func TestMatrixInvalidateDefaultPasswords(t *testing.T) {
 	conn, err := pgtest.GormOpen(t, sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
