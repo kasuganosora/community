@@ -666,6 +666,11 @@ func (c *FederationClient) GetStateContext(ctx context.Context, destServer, room
 // GetMissingEvents fetches missing events from a remote server.
 // POST /_matrix/federation/v1/get_missing_events/{roomId}.
 func (c *FederationClient) GetMissingEvents(destServer, roomID string, earliestEvents, latestEvents []string, limit int) ([]json.RawMessage, error) {
+	return c.GetMissingEventsContext(context.Background(), destServer, roomID, earliestEvents, latestEvents, limit)
+}
+
+// GetMissingEventsContext is GetMissingEvents bound to ctx.
+func (c *FederationClient) GetMissingEventsContext(ctx context.Context, destServer, roomID string, earliestEvents, latestEvents []string, limit int) ([]json.RawMessage, error) {
 	reqURL := fmt.Sprintf("%s/_matrix/federation/v1/get_missing_events/%s",
 		c.federationBaseURL(destServer), url.PathEscape(roomID))
 	body := map[string]any{
@@ -674,7 +679,7 @@ func (c *FederationClient) GetMissingEvents(destServer, roomID string, earliestE
 		"limit":           limit,
 	}
 
-	resp, respBody, err := c.doFederationRequest("POST", reqURL, destServer, body) //nolint:bodyclose
+	resp, respBody, err := c.doFederationRequestContext(ctx, "POST", reqURL, destServer, body, 0) //nolint:bodyclose
 	if err != nil {
 		return nil, fmt.Errorf("get_missing_events request failed: %w", err)
 	}
@@ -691,6 +696,57 @@ func (c *FederationClient) GetMissingEvents(destServer, roomID string, earliestE
 	}
 
 	return result.Events, nil
+}
+
+// GetEventContext fetches one PDU.
+// GET /_matrix/federation/v1/event/{eventId}.
+func (c *FederationClient) GetEventContext(ctx context.Context, destServer, eventID string) (json.RawMessage, error) {
+	eventURL := fmt.Sprintf("%s/_matrix/federation/v1/event/%s", c.federationBaseURL(destServer), url.PathEscape(eventID))
+	resp, body, err := c.doFederationRequestContext(ctx, http.MethodGet, eventURL, destServer, nil, 0) //nolint:bodyclose
+	if err != nil {
+		return nil, fmt.Errorf("federation event request failed: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("federation event returned status %d", resp.StatusCode)
+	}
+	var result struct {
+		PDUs []json.RawMessage `json:"pdus"`
+	}
+	if err = json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("failed to parse federation event response: %w", err)
+	}
+	if len(result.PDUs) == 0 {
+		return nil, errors.New("federation event response contained no PDU")
+	}
+	return result.PDUs[0], nil
+}
+
+// TimestampToEventContext maps a timestamp to an event ID.
+// GET /_matrix/federation/v1/timestamp_to_event/{roomId}.
+func (c *FederationClient) TimestampToEventContext(ctx context.Context, destServer, roomID string, ts int64, dir string) (string, int64, error) {
+	if dir != "f" && dir != "b" {
+		dir = "b"
+	}
+	rawURL := fmt.Sprintf("%s/_matrix/federation/v1/timestamp_to_event/%s?ts=%d&dir=%s",
+		c.federationBaseURL(destServer), url.PathEscape(roomID), ts, url.QueryEscape(dir))
+	resp, body, err := c.doFederationRequestContext(ctx, http.MethodGet, rawURL, destServer, nil, 1<<20) //nolint:bodyclose
+	if err != nil {
+		return "", 0, fmt.Errorf("timestamp_to_event request failed: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", 0, fmt.Errorf("timestamp_to_event returned status %d", resp.StatusCode)
+	}
+	var result struct {
+		EventID string `json:"event_id"`
+		TS      int64  `json:"origin_server_ts"`
+	}
+	if err = json.Unmarshal(body, &result); err != nil {
+		return "", 0, fmt.Errorf("failed to parse timestamp_to_event response: %w", err)
+	}
+	if result.EventID == "" {
+		return "", 0, errors.New("timestamp_to_event response contained no event")
+	}
+	return result.EventID, result.TS, nil
 }
 
 // FetchBackfill fetches message history from a remote server after joining a room.

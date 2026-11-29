@@ -24,6 +24,7 @@ func MatrixCommand() *cli.Command {
 		Usage: "Matrix homeserver maintenance",
 		Subcommands: []*cli.Command{
 			matrixMediaGCCommand(),
+			matrixFederationBackfillCommand(),
 			{
 				Name:  "invalidate-default-passwords",
 				Usage: "Invalidate passwords of accounts still using the legacy Matrix default password",

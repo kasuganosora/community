@@ -735,6 +735,8 @@ func handleFederationSend(c *gin.Context) {
 	}
 	pduResults := make(map[string]any)
 	notifiedRooms := make(map[string]bool)
+	// One budget for the whole transaction: a missing-prev burst cannot fan out.
+	fetchBudget := newInboundFederationBudget()
 
 	// Process PDUs
 	for _, pdu := range txn.PDUs {
@@ -762,7 +764,7 @@ func handleFederationSend(c *gin.Context) {
 			}
 		}
 
-		eventID, err := storeFederationPDU(hs, event)
+		eventID, err := persistIncomingFederationPDU(hs, event, txn.Origin, fetchBudget)
 		if err != nil {
 			if eventID == "" {
 				eventID = federationRejectedPDUKey(event, len(pduResults))
