@@ -17,6 +17,7 @@ it('edits a token in the prefilled sheet without changing the token', async () =
   const name = document.querySelector<HTMLInputElement>('#token-form input:not([type="checkbox"])')!
   expect(name.value).toBe('tbtest')
   expect(document.querySelector('#token-form select')).toBeNull()
+  expect(document.querySelector('#token-form input[type="radio"]')).toBeNull()
   expect(document.querySelector('.token-expiry-readonly')).not.toBeNull()
   const toggle = (scope: string) => [...document.querySelectorAll<HTMLLabelElement>('#token-form .connection-toggle')].find(l => l.textContent?.includes(scope))!.querySelector('input')!
   expect(toggle('read:notifications').checked).toBe(true)

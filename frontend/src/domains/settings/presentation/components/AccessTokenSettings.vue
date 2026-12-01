@@ -11,7 +11,11 @@ import { t } from '@/shared/i18n'
 
 const auth = useAuthStore()
 const rows = ref<AccessToken[]>([])
-const loading = ref(true), busy = ref(false), error = ref(''), formError = ref(''), name = ref(''), expires = ref(30), secret = ref(''), creating = ref(false), copied = ref(false)
+const loading = ref(true), busy = ref(false), error = ref(''), formError = ref(''), name = ref(''), secret = ref(''), creating = ref(false), copied = ref(false)
+// 0 means the new token does not expire. A finite lifetime is posted only
+// after that duration is selected in the form.
+const expiryChoices = [0, 7, 30, 90, 365]
+const expires = ref(0)
 const selected = ref<Set<string>>(new Set(['read:accounts', 'read:statuses']))
 const password = ref(''), otp = ref('')
 const isAdmin = computed(() => auth.currentUser?.is_admin === true || (auth.currentUser?.admin_permissions?.length ?? 0) > 0)
@@ -22,7 +26,7 @@ const editing = ref<AccessToken | null>(null)
 const reauth = computed(() => needsReauth(chosen.value.filter(s => !editing.value?.scopes.includes(s) && !(s.startsWith('admin:write:') && editing.value?.scopes.includes('admin:write')))))
 const canSubmit = computed(() => !busy.value && !!name.value.trim() && chosen.value.length > 0 && (!reauth.value || !!password.value))
 
-function reset() { editing.value = null; name.value = ''; password.value = ''; otp.value = ''; formError.value = ''; selected.value = new Set(['read:accounts', 'read:statuses']); expires.value = 30 }
+function reset() { editing.value = null; name.value = ''; password.value = ''; otp.value = ''; formError.value = ''; selected.value = new Set(['read:accounts', 'read:statuses']); expires.value = 0 }
 const scope = useSettingsScope(() => { loading.value = false; rows.value = []; secret.value = ''; error.value = ''; busy.value = false; creating.value = false; reset() })
 
 function toggle(key: string, on: boolean) { const next = new Set(selected.value); if (on) next.add(key); else next.delete(key); selected.value = next }
@@ -112,7 +116,14 @@ onMounted(load)
         <p v-if="formError" class="connection-error" role="alert">{{ formError }}</p>
         <label>{{ $t('settings.Connections.name') }}<input v-model="name" required maxlength="100" autocomplete="off" :disabled="busy" /></label>
         <p v-if="editing" class="connection-note token-expiry-readonly">{{ $t('settings.Connections.expiry') }}: {{ editing.expires_at ? new Date(editing.expires_at).toLocaleDateString() : $t('settings.Connections.never') }} · {{ $t('settings.Connections.editKeepsToken') }}</p>
-        <label v-else>{{ $t('settings.Connections.expiry') }}<select v-model="expires" :disabled="busy"><option v-for="days in [7, 30, 90, 365]" :key="days" :value="days">{{ $t('settings.Connections.days', { count: days }) }}</option><option :value="0">{{ $t('settings.Connections.never') }}</option></select></label>
+        <fieldset v-else class="token-expiry" :disabled="busy" aria-describedby="token-expiry-hint">
+          <legend>{{ $t('settings.Connections.expiry') }}</legend>
+          <p id="token-expiry-hint" class="connection-note">{{ $t('settings.Connections.expiryHint') }}</p>
+          <label v-for="days in expiryChoices" :key="days" class="token-expiry__choice">
+            <input v-model="expires" type="radio" name="token-expiry" :value="days" />
+            <span>{{ days === 0 ? $t('settings.Connections.never') : $t('settings.Connections.days', { count: days }) }}</span>
+          </label>
+        </fieldset>
         <fieldset :disabled="busy" class="token-perms">
           <legend>{{ $t('settings.Connections.permissions') }}</legend>
           <div class="connection-actions"><button type="button" class="btn btn--secondary" @click="disableAll">{{ $t('settings.Connections.disableAll') }}</button><button type="button" class="btn btn--secondary" @click="enableAll">{{ $t('settings.Connections.enableAll') }}</button></div>
@@ -139,6 +150,9 @@ onMounted(load)
 </template>
 <style>
 .token-form { padding: 4px 4px 24px; }
+.connection-form .token-expiry__choice { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 4px 0; cursor: pointer; }
+.connection-form .token-expiry__choice input[type="radio"] { width: 1.25rem; height: 1.25rem; min-width: 1.25rem; margin: 0; padding: 0; flex: 0 0 auto; accent-color: var(--color-accent); border: 1px solid var(--color-separator); border-radius: 50%; background: var(--color-bg); }
+.connection-form .token-expiry__choice input[type="radio"]:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 3px; }
 .token-perm { display: grid; gap: 2px; min-width: 0; }
 .token-perm code { font-size: var(--text-caption1, 11px); color: var(--color-label-secondary); overflow-wrap: anywhere; }
 .token-perms { display: grid; gap: 2px; }

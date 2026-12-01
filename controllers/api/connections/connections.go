@@ -91,11 +91,14 @@ func canHoldAdminScopes(c *gin.Context, userID uint64) (bool, error) {
 
 func CreateToken(c *gin.Context) {
 	var input struct {
-		Name          string   `json:"name"`
-		Scopes        []string `json:"scopes"`
-		ExpiresInDays int      `json:"expires_in_days"`
-		Password      string   `json:"password"`
-		OTP           string   `json:"otp"`
+		Name   string   `json:"name"`
+		Scopes []string `json:"scopes"`
+		// ExpiresInDays is 0 when the JSON field is omitted. 0 means the token
+		// does not expire. A finite lifetime must be sent explicitly as 7, 30,
+		// 90, or 365.
+		ExpiresInDays int    `json:"expires_in_days"`
+		Password      string `json:"password"`
+		OTP           string `json:"otp"`
 	}
 	if c.ShouldBindJSON(&input) != nil {
 		invalid(c)

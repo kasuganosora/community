@@ -60,6 +60,24 @@ func TestPersonalTokensScopeIsolationAndRevocation(t *testing.T) {
 	require.Equal(t, 401, f.request("GET", "/api/v1/accounts/verify_credentials", output.Token, "").Code)
 }
 
+// A create body that leaves out expires_in_days must not gain a 30-day lifetime.
+func TestCreateTokenOmittedExpiryNeverExpires(t *testing.T) {
+	f, owner, _ := newConnectionsFixture(t)
+	created := f.request("POST", "/api/v1/settings/tokens", owner, `{"name":"lasting reader","scopes":["read"]}`)
+	require.Equal(t, 201, created.Code, created.Body.String())
+	var output struct {
+		Item models.PersonalAccessToken `json:"item"`
+	}
+	require.NoError(t, json.Unmarshal(created.Body.Bytes(), &output))
+	require.Nil(t, output.Item.ExpiresAt)
+	var meta models.PersonalAccessToken
+	require.NoError(t, f.conn.Where("user_id = ? AND name = ?", f.owner.UserId, "lasting reader").First(&meta).Error)
+	require.Nil(t, meta.ExpiresAt)
+	var row models.AuthToken
+	require.NoError(t, f.conn.Where("token = ? AND user_id = ?", meta.TokenHash, meta.UserID).First(&row).Error)
+	require.Nil(t, row.ExpiredAt)
+}
+
 func TestPersonalWebhooksOwnerValidationAndSecretLifecycle(t *testing.T) {
 	f, owner, other := newConnectionsFixture(t)
 	path := "/api/v1/settings/webhooks"

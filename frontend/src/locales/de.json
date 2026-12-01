@@ -3098,6 +3098,7 @@
       "read": "Kontodaten lesen",
       "write": "Kontodaten ändern und Beiträge veröffentlichen",
       "expiry": "Gültigkeitsdauer",
+      "expiryHint": "Neue Token laufen nur ab, wenn eine Dauer ausgewählt wird.",
       "days": "{count} Tage",
       "never": "Unbegrenzt",
       "generateSecret": "Leer lassen, um ein sicheres Geheimnis zu erzeugen.",
