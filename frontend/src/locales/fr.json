@@ -3098,6 +3098,7 @@
       "read": "Lire les données du compte",
       "write": "Modifier les données du compte et publier",
       "expiry": "Durée de validité",
+      "expiryHint": "Les nouveaux jetons n’expirent pas, sauf si une durée est choisie.",
       "days": "{count} jours",
       "never": "Sans expiration",
       "generateSecret": "Laissez vide pour générer un secret sécurisé.",

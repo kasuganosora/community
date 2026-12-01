@@ -3098,6 +3098,7 @@
       "read": "Read account data",
       "write": "Modify account data and publish posts",
       "expiry": "Expires in",
+      "expiryHint": "New tokens never expire unless you select a duration.",
       "days": "{count} days",
       "never": "Never expires",
       "generateSecret": "Leave blank to generate a secure secret.",

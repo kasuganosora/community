@@ -42,7 +42,7 @@ it('does not reveal a token that finishes creating after switching accounts', as
   await flushPromises()
   document.querySelector<HTMLFormElement>('#token-form')!.dispatchEvent(new Event('submit'))
   await flushPromises()
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({ name: 'My app', scopes: ['read:accounts', 'read:statuses'] }))
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ name: 'My app', scopes: ['read:accounts', 'read:statuses'], expires_in_days: 0 }))
   sessionEpoch.value++
   resolve({ token: 'must-not-leak', item: { id: 'token-1', name: 'My app', scopes: ['read'], created_at: '', expires_at: null } })
   await flushPromises()
@@ -101,6 +101,6 @@ it('shows Matrix scopes as opt-in toggles that enable-all and read/write never i
   await flushPromises()
   document.querySelector<HTMLFormElement>('#token-form')!.dispatchEvent(new Event('submit'))
   await flushPromises()
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({ scopes: ['push', 'read', 'write', 'write:matrix'] }))
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ scopes: ['push', 'read', 'write', 'write:matrix'], expires_in_days: 0 }))
   wrapper.unmount()
 })

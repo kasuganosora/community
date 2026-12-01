@@ -8,7 +8,10 @@ login session; delegated OAuth tokens cannot create more credentials or hooks.
 ## Access tokens
 
 `POST /api/v1/settings/tokens` accepts `name`, `scopes` (`read`, `write`, or both),
-and `expires_in_days` (`7`, `30`, `90`, `365`, or `0` for no expiry). These are
+and `expires_in_days`. Allowed values are `7`, `30`, `90`, `365`, and `0`
+(no expiry). Omitting `expires_in_days` is the same as `0`: the token does not
+expire. The settings page lists these choices and also defaults to no expiry;
+a lifetime is stored only when one of the durations is selected. These are
 the existing coarse OAuth scopes, not administrator privileges. The response
 contains `item` and a `token` shown only once. Only its SHA-256 digest is stored.
 `GET` lists metadata, and `DELETE /:id` immediately revokes a token. Each user
