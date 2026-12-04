@@ -86,10 +86,9 @@ func (f *Follow) AfterCreate(tx *gorm.DB) (err error) {
 		return err
 	}
 	if f.Status == FollowStatusFollowed {
-		event.Trigger("account", event.Event{
-			Name: "follow", //nolint:goconst
-			Data: f,
-		})
+		if err = triggerRelationshipNotification(tx, f, "follow"); err != nil {
+			return err
+		}
 
 		// 直接关注（非请求态）：维护关注者/被关注者的计数。
 		// 注意：申请关注（FollowStatusRequested）不计入计数，待被关注者批准后
@@ -98,10 +97,9 @@ func (f *Follow) AfterCreate(tx *gorm.DB) (err error) {
 	}
 
 	if f.Status == FollowStatusRequested {
-		event.Trigger("account", event.Event{
-			Name: "follow-request",
-			Data: f,
-		})
+		if err = triggerRelationshipNotification(tx, f, "follow-request"); err != nil {
+			return err
+		}
 	}
 
 	return
@@ -109,10 +107,7 @@ func (f *Follow) AfterCreate(tx *gorm.DB) (err error) {
 
 func (f *Follow) AfterUpdate(tx *gorm.DB) (err error) {
 	if f.Status == FollowStatusFollowed {
-		event.Trigger("account", event.Event{
-			Name: "follow",
-			Data: f,
-		})
+		err = triggerRelationshipNotification(tx, f, "follow")
 	}
 
 	return
