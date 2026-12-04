@@ -933,8 +933,13 @@ func handleFollowActivity(ctx context.Context, c *gin.Context, activity map[stri
 			return
 		}
 
-		// Send notification to target user about follow request
-		createFollowRequestNotificationContext(ctx, remoteAccount.Id, targetAccount.Id)
+		// The follow hook records the request notification in this transaction.
+		// When that hook is not registered, insert it here on the same transaction.
+		if err := createFollowRequestNotificationContext(ctx, remoteAccount.Id, targetAccount.Id); err != nil {
+			log.Error("Failed to create follow request notification: %v", err)
+			c.JSON(500, gin.H{"error": "failed to create follow request"})
+			return
+		}
 		log.Info("Created follow request from %s to %s", actor, targetAccount.Username)
 	} else {
 		// Auto-accept follow
@@ -1648,19 +1653,8 @@ func handleAddActivity(ctx context.Context, c *gin.Context, activity map[string]
 
 	// Handle different target types
 	if strings.Contains(target, "/collections/featured") {
-		// Adding to featured/pinned statuses collection
-		var status models.Status
-		err := activityDB(ctx).Scopes(statusByObjectRef(object)).First(&status).Error
-		if err == nil {
-			// Mark as featured (pinned)
-			if status.AccountId == remoteAccount.Id {
-				now := time.Now()
-				activityDB(ctx).Model(&status).Updates(map[string]any{
-					"pinned":     true,
-					"updated_at": now,
-				})
-				log.Info("Pinned status %d from %s", status.Id, actor)
-			}
+		if failed := syncFeaturedPin(ctx, c, actor, remoteAccount, object, true); failed {
+			return
 		}
 	}
 
@@ -1698,19 +1692,8 @@ func handleRemoveActivity(ctx context.Context, c *gin.Context, activity map[stri
 
 	// Handle different target types
 	if strings.Contains(target, "/collections/featured") {
-		// Removing from featured/pinned statuses collection
-		var status models.Status
-		err := activityDB(ctx).Scopes(statusByObjectRef(object)).First(&status).Error
-		if err == nil {
-			// Unmark as featured (unpin)
-			if status.AccountId == remoteAccount.Id {
-				now := time.Now()
-				activityDB(ctx).Model(&status).Updates(map[string]any{
-					"pinned":     false,
-					"updated_at": now,
-				})
-				log.Info("Unpinned status %d from %s", status.Id, actor)
-			}
+		if failed := syncFeaturedPin(ctx, c, actor, remoteAccount, object, false); failed {
+			return
 		}
 	}
 
@@ -1724,7 +1707,12 @@ func SharedInbox(c *gin.Context) {
 }
 
 // createFollowRequestNotification creates a notification for follow requests.
-func createFollowRequestNotificationContext(ctx context.Context, fromAccountId, toAccountId uint64) {
+// A registered relationship notifier already wrote the row in Follow.AfterCreate,
+// on this same transaction. Inserting again would duplicate it.
+func createFollowRequestNotificationContext(ctx context.Context, fromAccountId, toAccountId uint64) error {
+	if models.RelationshipNotifierRegistered() {
+		return nil
+	}
 	notification := &models.Notification{
 		AccountId:     toAccountId,
 		FromAccountId: fromAccountId,
@@ -1733,10 +1721,55 @@ func createFollowRequestNotificationContext(ctx context.Context, fromAccountId, 
 
 	err := activityDB(ctx).Create(notification).Error
 	if err != nil {
-		log.Error("Failed to create follow request notification: %v", err)
-	} else {
-		log.Debug("Created follow request notification for account %d from %d", toAccountId, fromAccountId)
+		return err
 	}
+	log.Debug("Created follow request notification for account %d from %d", toAccountId, fromAccountId)
+	return nil
+}
+
+// syncFeaturedPin records a remote featured Add/Remove in pin_statuses.
+// statuses has no pinned column; an update of that column aborts the inbox
+// transaction. failed means a response was already written and the caller
+// must return without further SQL on this transaction.
+func syncFeaturedPin(ctx context.Context, c *gin.Context, actor string, owner *models.Account, object string, pin bool) (failed bool) {
+	var status models.Status
+	err := activityDB(ctx).Scopes(statusByObjectRef(object)).First(&status).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false
+	}
+	if err != nil {
+		log.Error("Failed to load status for featured collection: %v", err)
+		c.JSON(500, gin.H{"error": "failed to update featured status"})
+		return true
+	}
+	if status.AccountId != owner.Id {
+		return false
+	}
+	conn := activityDB(ctx)
+	if pin {
+		pinned, err := status.IsPinned(conn, owner)
+		if err != nil {
+			log.Error("Failed to read pin for status %d: %v", status.Id, err)
+			c.JSON(500, gin.H{"error": "failed to pin status"})
+			return true
+		}
+		if !pinned {
+			if err := conn.Create(&models.PinStatus{AccountId: owner.Id, StatusId: status.Id}).Error; err != nil {
+				log.Error("Failed to pin status %d: %v", status.Id, err)
+				c.JSON(500, gin.H{"error": "failed to pin status"})
+				return true
+			}
+		}
+		log.Info("Pinned status %d from %s", status.Id, actor)
+		return false
+	}
+	if err := conn.Where("account_id = ? AND status_id = ?", owner.Id, status.Id).Delete(&models.PinStatus{}).Error; err != nil {
+		log.Error("Failed to unpin status %d: %v", status.Id, err)
+		c.JSON(500, gin.H{"error": "failed to unpin status"})
+		return true
+	}
+	log.Info("Unpinned status %d from %s", status.Id, actor)
+	return false
 }
 
 // createAdminReportNotification creates a notification for admins about a new report.
