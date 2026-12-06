@@ -55,6 +55,9 @@ const failedDecorations = ref<string[]>([])
 function decorationFailed(key: string) {
   if (!failedDecorations.value.includes(key)) failedDecorations.value = [...failedDecorations.value, key]
 }
+// A failed image is hidden in place; the underlay should leave with it so an
+// undecorated circle never flashes white.
+const hasVisibleDecoration = computed(() => decorations.value.some(d => !failedDecorations.value.includes(d.key)))
 const avatarSize = computed(() => props.size || 40)
 const onlineStatus = computed(() => {
   const status = props.account.online_status
@@ -160,7 +163,8 @@ function imageFailed(event: Event) {
 </script>
 
 <template>
-  <span class="avatar-frame" :style="{ width: `${avatarSize}px`, height: `${avatarSize}px` }" @pointerenter="hoverStart" @pointerleave="hoverEnd">
+  <span class="avatar-frame" :class="{ 'avatar-frame--decorated': hasVisibleDecoration }" :style="{ width: `${avatarSize}px`, height: `${avatarSize}px` }" @pointerenter="hoverStart" @pointerleave="hoverEnd">
+    <span v-if="hasVisibleDecoration" class="avatar-decoration-underlay" aria-hidden="true" />
     <svg v-if="account.is_cat" class="avatar-cat-ears" viewBox="0 0 100 60" aria-hidden="true" focusable="false">
       <path class="avatar-cat-ears__fur" d="M7 54 C4 35 3 10 10 3 C21 6 34 22 39 37 Z M61 37 C66 22 79 6 90 3 C97 10 96 35 93 54 Z" />
       <path class="avatar-cat-ears__inner" d="M13 40 Q9 20 12 13 Q24 22 29 34 Z M71 34 Q76 22 88 13 Q91 20 87 40 Z" />
@@ -211,6 +215,21 @@ function imageFailed(event: Event) {
 
 <style scoped>
 .avatar-frame { display: inline-flex; position: relative; flex-shrink: 0; vertical-align: middle; }
+/* Transparent sectors in a decoration composite over the page. A light circle
+   slightly larger than the avatar (112%) sits under the artwork so those gaps,
+   including a 4px page-colored ring, stay light. Clipping stays on .user-avatar. */
+.avatar-decoration-underlay {
+  position: absolute;
+  z-index: 0;
+  top: -6%;
+  left: -6%;
+  width: 112%;
+  height: 112%;
+  border-radius: 50%;
+  background: #fff;
+  pointer-events: none;
+}
+.avatar-frame--decorated > .user-avatar { background: #fff; }
 /* Original vector artwork for Community cat avatars. */
 .avatar-online { position: absolute; z-index: 2; right: 4%; bottom: 4%; width: 18%; height: 18%; min-width: 10px; min-height: 10px; border-radius: 50%; border: 2px solid var(--td-bg-color-container, #fff); box-sizing: border-box; }
 .avatar-online--online { background: var(--td-success-color, #2ba471); }
