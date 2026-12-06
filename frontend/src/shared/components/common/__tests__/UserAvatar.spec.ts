@@ -105,4 +105,49 @@ describe('fixed-size account avatars', () => {
     expect(wrapper.find('.avatar-decoration').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('places a light underlay beneath shown decorations only', async () => {
+    const plain = mount(UserAvatar, { props: { account } })
+    expect(plain.find('.avatar-decoration-underlay').exists()).toBe(false)
+    expect(plain.get('.avatar-frame').classes()).not.toContain('avatar-frame--decorated')
+    expect(plain.get('.user-avatar').element.parentElement).toBe(plain.get('.avatar-frame').element)
+    plain.unmount()
+
+    const decorated = mount(UserAvatar, { props: { account: { ...account, avatar_decorations: [
+      { id: '1', url: '/api/v1/avatar_decorations/1/image' },
+      { id: '2', url: '/api/v1/avatar_decorations/2/image' },
+    ] } } })
+    const frame = decorated.get('.avatar-frame')
+    expect(frame.classes()).toContain('avatar-frame--decorated')
+    const children = [...frame.element.children]
+    const underlayAt = children.findIndex(el => el.classList.contains('avatar-decoration-underlay'))
+    const avatarAt = children.findIndex(el => el.classList.contains('user-avatar'))
+    const decorationAt = children.findIndex(el => el.classList.contains('avatar-decoration'))
+    expect(underlayAt).toBeGreaterThanOrEqual(0)
+    expect(underlayAt).toBeLessThan(avatarAt)
+    expect(decorationAt).toBeGreaterThan(avatarAt)
+    expect(decorated.get('.avatar-decoration-underlay').attributes('aria-hidden')).toBe('true')
+    expect(decorated.get('.user-avatar').classes()).toContain('user-avatar')
+    const decoration = decorated.get('.avatar-decoration')
+    expect(decoration.attributes('style') || '').not.toContain('width')
+    expect(frame.attributes('style') || '').not.toContain('overflow')
+
+    await decoration.trigger('error')
+    expect(decorated.find('.avatar-decoration-underlay').exists()).toBe(true)
+    expect(decorated.get('.avatar-frame').classes()).toContain('avatar-frame--decorated')
+    await decorated.findAll('.avatar-decoration')[1].trigger('error')
+    expect(decorated.find('.avatar-decoration-underlay').exists()).toBe(false)
+    expect(decorated.get('.avatar-frame').classes()).not.toContain('avatar-frame--decorated')
+    expect(decorated.find('.avatar-decoration').exists()).toBe(true)
+    decorated.unmount()
+
+    const hidden = mount(UserAvatar, { props: { account: { ...account, avatar_decoration_url: '/api/v1/avatar_decorations/7/image' }, decorations: [] } })
+    expect(hidden.find('.avatar-decoration-underlay').exists()).toBe(false)
+    hidden.unmount()
+
+    const rejected = mount(UserAvatar, { props: { account: { ...account, avatar_decoration_url: 'https://remote.test/decor.png' } } })
+    expect(rejected.find('.avatar-decoration-underlay').exists()).toBe(false)
+    expect(rejected.find('.avatar-decoration').exists()).toBe(false)
+    rejected.unmount()
+  })
 })
