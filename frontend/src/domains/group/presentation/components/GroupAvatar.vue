@@ -1,23 +1,30 @@
 <script setup lang="ts">
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { safeGroupURL } from '../../domain/group'
-import { groupApi } from '../../infrastructure/groupApi'
+import { groupAvatarMediaKey, retainGroupAvatarMedia } from '../groupAvatarMedia'
 const props = withDefaults(defineProps<{ name: string; url?: string; size?: number }>(), { size: 42 })
 const source = ref('')
 const failed = ref(false)
-let objectURL = '', controller: AbortController | undefined
+let releaseHeld: (() => void) | undefined
+let heldKey = ''
+let ticket = 0
 const hue = computed(() => [...props.name].reduce((hash, char) => ((hash * 31) + char.codePointAt(0)!) | 0, 0) % 360)
-watch(() => props.url, async raw => {
-  controller?.abort(); if (objectURL) URL.revokeObjectURL(objectURL)
-  source.value = ''; failed.value = false; objectURL = ''; controller = new AbortController()
-  const signal = controller.signal, url = safeGroupURL(raw)
+watch(() => props.url, raw => {
+  const key = groupAvatarMediaKey(raw)
+  if (key && key === heldKey) return
+  const mine = ++ticket
+  source.value = ''; failed.value = false
+  releaseHeld?.(); releaseHeld = undefined; heldKey = ''
+  const url = safeGroupURL(raw)
   if (!url) return
-  const parsed = new URL(url)
-  if (parsed.origin === window.location.origin && parsed.pathname.startsWith('/api/v1/chat/groups/')) {
-    try { const blob = await groupApi.media(url, signal); if (!signal.aborted && /^(image\/(png|jpeg|gif|webp))$/.test(blob.type)) { objectURL = URL.createObjectURL(blob); source.value = objectURL } } catch { /* algorithmic fallback */ }
-  } else source.value = url
+  if (!key) { source.value = url; return }
+  const lease = retainGroupAvatarMedia(raw)
+  heldKey = key
+  releaseHeld = lease.release
+  if (lease.objectURL) source.value = lease.objectURL
+  void lease.ready.then(objectURL => { if (mine === ticket) source.value = objectURL })
 }, { immediate: true })
-onBeforeUnmount(() => { controller?.abort(); if (objectURL) URL.revokeObjectURL(objectURL) })
+onBeforeUnmount(() => { ticket++; releaseHeld?.(); releaseHeld = undefined; heldKey = '' })
 </script>
 <template><span class="group-avatar" :style="{ width: `${size}px`, height: `${size}px`, '--avatar-hue': hue }" aria-hidden="true"><img v-if="source && !failed" :src="source" alt="" referrerpolicy="no-referrer" @error="failed = true" /><span v-else>{{ [...name.trim()].slice(0, 1).join('') || '#' }}</span></span></template>
 <style scoped>
