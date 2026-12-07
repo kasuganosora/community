@@ -46,6 +46,10 @@ function go(to: string) {
   }
   router.push(to).catch(() => {})
 }
+
+function signIn() {
+  router.push({ name: 'login', query: { redirect: route.fullPath } }).catch(() => {})
+}
 </script>
 
 <template>
@@ -68,7 +72,18 @@ function go(to: string) {
       <span class="tabbar__label">{{ tab.label }}</span>
     </button>
     <button
-      v-if="authStore.currentUser"
+      v-if="!authStore.currentUser"
+      type="button"
+      class="tabbar__item"
+      data-testid="tabbar-sign-in"
+      :aria-label="$t('shared.LeftSidebar.signIn')"
+      @click="signIn"
+    >
+      <span class="tabbar__icon"><t-icon name="user" :size="26" /></span>
+      <span class="tabbar__label">{{ $t('shared.LeftSidebar.signIn') }}</span>
+    </button>
+    <button
+      v-else
       type="button"
       class="tabbar__item"
       :class="{ 'tabbar__item--active': active === 'me' }"

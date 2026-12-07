@@ -329,16 +329,26 @@ function onReplied(reply: MastodonStatus) {
 }
 
 function focusReply() {
+  if (!authStore.currentUser) {
+    router.push({ name: 'login', query: { redirect: route.fullPath } }).catch(() => {})
+    return
+  }
   replyComposer.value?.focus()
 }
 
 function goBack() {
-  // Check if there's history to go back to, otherwise go to home
+  // A direct visit has no in-app history. Home is login-only, so a guest
+  // returns to the author's public profile instead of the landing page.
   if (window.history.state?.back) {
     router.back()
-  } else {
-    router.push({ name: 'home' })
+    return
   }
+  const username = route.params.username
+  if (!authStore.currentUser && typeof username === 'string' && username) {
+    router.push({ name: 'profile', params: { username } }).catch(() => {})
+    return
+  }
+  router.push({ name: authStore.currentUser ? 'home' : 'landing' }).catch(() => {})
 }
 
 async function togglePin() {
@@ -441,7 +451,10 @@ async function togglePin() {
         </FilteredNotice>
       </article>
 
-      <PostComposer ref="replyComposer" :reply-to="mainStatus" @posted="onReplied" />
+      <div v-if="!authStore.currentUser" class="detail-reply-signin">
+        <router-link data-testid="post-reply-signin" class="btn btn--primary" :to="{ name: 'login', query: { redirect: route.fullPath } }">{{ $t('user.ProfilePage.signinRequiredAction') }}</router-link>
+      </div>
+      <PostComposer v-else ref="replyComposer" :reply-to="mainStatus" @posted="onReplied" />
 
       <!-- Reply governance toolbar (chronological / hot sort + author-only filter) -->
       <div v-if="descendants.length || authorOnly || replySort === 'hot'" class="reply-toolbar">
@@ -518,6 +531,10 @@ async function togglePin() {
 <style scoped>
 .detail-page {
   min-height: 100dvh;
+}
+.detail-reply-signin {
+  padding: var(--space-4);
+  border-bottom: var(--hairline) solid var(--color-separator);
 }
 .reply-toolbar {
   display: flex;

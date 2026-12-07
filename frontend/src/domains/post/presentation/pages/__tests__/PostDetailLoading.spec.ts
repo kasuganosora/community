@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, shallowMount } from '@vue/test-utils'
-import { createPinia } from 'pinia'
+import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
 import PostDetailPage from '../PostDetailPage.vue'
 import PostCard from '@/shared/components/post/PostCard.vue'
 import { postApi } from '../../../infrastructure/postApi'
-import type { MastodonStatus } from '@/shared/types/mastodon'
+import { useAuthStore } from '@/domains/auth/presentation/stores/authStore'
+import type { MastodonAccount, MastodonStatus } from '@/shared/types/mastodon'
 
 const route = reactive({ params: { statusId: 'a' }, query: {} })
 vi.mock('vue-router', () => ({ useRoute: () => route, useRouter: () => ({ push: vi.fn(), back: vi.fn() }) }))
@@ -66,7 +67,10 @@ describe('post detail partial loading', () => {
     const pending = deferred<Context>()
     vi.spyOn(postApi, 'getStatus').mockResolvedValue(row('a'))
     vi.spyOn(postApi, 'getContext').mockReturnValue(pending.promise)
-    const wrapper = mountPage()
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    useAuthStore().currentUser = { id: 'me', username: 'me', acct: 'me' } as MastodonAccount
+    const wrapper = shallowMount(PostDetailPage, { global: { plugins: [pinia] } })
     await flushPromises()
     wrapper.findComponent({ name: 'PostComposer' }).vm.$emit('posted', row('local-reply'))
     pending.resolve({ ancestors: [], descendants: [row('existing-reply'), row('local-reply')] })

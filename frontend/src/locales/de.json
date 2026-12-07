@@ -109,7 +109,8 @@
       "s16": "Profil",
       "s17": "Verwaltung",
       "s18": "Einstellungen",
-      "s19": "Abmelden fehlgeschlagen, bitte später erneut versuchen"
+      "s19": "Abmelden fehlgeschlagen, bitte später erneut versuchen",
+      "signIn": "Anmelden"
     },
     "MobileTabBar": {
       "s1": "Hauptnavigation",

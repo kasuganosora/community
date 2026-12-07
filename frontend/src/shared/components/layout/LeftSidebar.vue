@@ -131,7 +131,13 @@ async function handleLogout() {
     </div>
 
     <!-- User Info -->
-    <div class="sidebar-user" v-if="authStore.currentUser">
+    <div v-if="!authStore.currentUser" class="sidebar-user">
+      <router-link class="nav-item sidebar-signin" data-testid="sidebar-sign-in" :to="{ name: 'login', query: { redirect: route.fullPath } }" :aria-label="$t('shared.LeftSidebar.signIn')">
+        <span class="nav-item__icon"><t-icon name="user" :size="26" aria-hidden="true" /></span>
+        <span class="nav-item__label">{{ $t('shared.LeftSidebar.signIn') }}</span>
+      </router-link>
+    </div>
+    <div class="sidebar-user" v-else>
       <t-popup v-model:visible="menuOpen" trigger="click" placement="top-left" overlay-class-name="sidebar-account-popup" :overlay-inner-style="{ padding: '4px' }">
         <button ref="accountButton" type="button" class="user-info" data-qa="sidebar-account" aria-haspopup="menu" :aria-expanded="menuOpen" :aria-label="$t('shared.LeftSidebar.s6', [authStore.currentUser.username])">
           <UserAvatar :account="authStore.currentUser" :size="42" />
@@ -306,6 +312,10 @@ async function handleLogout() {
 .sidebar-user {
   margin-top: auto;
   padding-top: var(--space-3);
+}
+
+.sidebar-signin {
+  width: 100%;
 }
 
 .user-info {
