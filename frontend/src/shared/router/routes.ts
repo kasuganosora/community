@@ -175,6 +175,8 @@ const MainRoutes: RouteRecordRaw[] = [
     name: RouteNames.PROFILE,
     component: lazyRoute(() => import('@/domains/user/presentation/pages/ProfilePage.vue'), pageHeading),
     props: true,
+    // Public permalink. Child meta overrides the app shell's requiresAuth.
+    meta: { requiresAuth: false },
   },
   {
     path: '@:username/followers',
@@ -209,6 +211,9 @@ const MainRoutes: RouteRecordRaw[] = [
     name: RouteNames.POST_DETAIL,
     component: lazyRoute(() => import('@/domains/post/presentation/pages/PostDetailPage.vue'), pageHeading),
     props: true,
+    // Public permalink, including the numeric /@user/:id alias. Followers-only
+    // and direct posts stay rejected by the status API.
+    meta: { requiresAuth: false },
   },
 ]
 

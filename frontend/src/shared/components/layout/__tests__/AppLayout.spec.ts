@@ -1,9 +1,13 @@
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { createPinia, setActivePinia } from 'pinia'
 import { describe, expect, it, vi } from 'vitest'
 import AppLayout from '../AppLayout.vue'
-vi.mock('@/shared/composables/useUiChrome', () => ({ useUiChrome: () => ({ openCompose: vi.fn() }) }))
+import { useAuthStore } from '@/domains/auth/presentation/stores/authStore'
+import type { MastodonAccount } from '@/shared/types/mastodon'
+const { openCompose } = vi.hoisted(() => ({ openCompose: vi.fn() }))
+vi.mock('@/shared/composables/useUiChrome', () => ({ useUiChrome: () => ({ openCompose }) }))
 vi.mock('@/shared/composables/useScrollEdge', () => ({ useScrollEdge: vi.fn() }))
 async function setup() {
   const page = { template: '<div />' }
@@ -15,10 +19,13 @@ async function setup() {
     { path: '/groups/:groupId', name: 'group', component: page },
     { path: '/settings', name: 'settings', component: page },
     { path: '/search', name: 'search', component: page },
+    { path: '/login', name: 'login', component: page },
     { path: '/@:username/:statusId', name: 'post-detail', component: page },
   ] })
   await router.push('/'); await router.isReady()
-  const wrapper = mount(AppLayout, { global: { plugins: [router], stubs: { LeftSidebar: true, RightSidebar: true, MobileTabBar: true, ComposeSheet: true, AccountSheet: true, AccountsManagerDialog: true, NotificationWatcher: true, RouterView: true, TIcon: true } } })
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const wrapper = mount(AppLayout, { global: { plugins: [router, pinia], stubs: { LeftSidebar: true, RightSidebar: true, MobileTabBar: true, ComposeSheet: true, AccountSheet: true, AccountsManagerDialog: true, NotificationWatcher: true, RouterView: true, TIcon: true } } })
   return { wrapper, router }
 }
 describe('message composer mobile controls', () => {
@@ -54,6 +61,21 @@ describe('message composer mobile controls', () => {
     }
     await router.push('/'); await nextTick()
     expect(wrapper.find('.app-layout__right').exists()).toBe(true)
+    wrapper.unmount()
+  })
+  it('sends a signed-out visitor from the post button to sign in, and opens compose once they are signed in', async () => {
+    openCompose.mockClear()
+    const { wrapper, router } = await setup()
+    await router.push('/@alice/123'); await nextTick()
+    await wrapper.get('.app-fab').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.name).toBe('login')
+    expect(router.currentRoute.value.query.redirect).toBe('/@alice/123')
+    expect(openCompose).not.toHaveBeenCalled()
+    useAuthStore().currentUser = { id: 'me', username: 'me', acct: 'me' } as MastodonAccount
+    await nextTick()
+    await wrapper.get('.app-fab').trigger('click')
+    expect(openCompose).toHaveBeenCalledOnce()
     wrapper.unmount()
   })
 })

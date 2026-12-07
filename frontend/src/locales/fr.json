@@ -109,7 +109,8 @@
       "s16": "Profil",
       "s17": "Administration",
       "s18": "Paramètres",
-      "s19": "Échec de la déconnexion, réessayez plus tard"
+      "s19": "Échec de la déconnexion, réessayez plus tard",
+      "signIn": "Se connecter"
     },
     "MobileTabBar": {
       "s1": "Navigation principale",

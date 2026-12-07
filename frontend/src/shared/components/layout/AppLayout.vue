@@ -9,10 +9,13 @@ import AccountsManagerDialog from '@/shared/components/account/AccountsManagerDi
 import { useUiChrome } from '@/shared/composables/useUiChrome'
 import { useScrollEdge } from '@/shared/composables/useScrollEdge'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import { useAuthStore } from '@/domains/auth/presentation/stores/authStore'
 import { useKeyboardInset } from '@/shared/composables/useMobileDock'
 
 const { openCompose } = useUiChrome()
+const authStore = useAuthStore()
+const router = useRouter()
 useScrollEdge()
 
 // On a profile the header's follow/edit button sits where the FAB floats on
@@ -32,6 +35,13 @@ const onScroll = () => { if (!scrollFrame) scrollFrame = requestAnimationFrame(r
 onMounted(() => window.addEventListener('scroll', onScroll, { passive: true }))
 onBeforeUnmount(() => { window.removeEventListener('scroll', onScroll); if (scrollFrame) cancelAnimationFrame(scrollFrame) })
 watch(() => route.fullPath, () => { scrollY.value = window.scrollY })
+function onCompose() {
+  if (!authStore.currentUser) {
+    router.push({ name: 'login', query: { redirect: route.fullPath } }).catch(() => {})
+    return
+  }
+  openCompose()
+}
 const fabHidden = computed(() => {
   const name = String(route.name)
   return isSettings.value || isGroups.value || (name === 'search' && route.query.type === 'groups') || name === 'messages' || name === 'chat-conversation' || name === 'post-detail' || name === 'bookmark-folder' || (PROFILE_ROUTES.has(name) && scrollY.value < 600)
@@ -68,7 +78,7 @@ useKeyboardInset()
       :aria-hidden="fabHidden ? 'true' : undefined"
       :aria-label="$t('shared.AppLayout.s1')"
       data-shot="compose"
-      @click="openCompose"
+      @click="onCompose"
     >
       <t-icon name="edit" :size="24" />
     </button>

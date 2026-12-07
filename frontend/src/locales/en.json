@@ -109,7 +109,8 @@
       "s16": "Profile",
       "s17": "Admin",
       "s18": "Settings",
-      "s19": "Couldn’t sign out, please try again later"
+      "s19": "Couldn’t sign out, please try again later",
+      "signIn": "Sign in"
     },
     "MobileTabBar": {
       "s1": "Main navigation",
