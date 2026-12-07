@@ -3,8 +3,10 @@ import AdvertisementCard from '@/shared/components/widgets/AdvertisementCard.vue
 import SearchBox from '@/shared/components/widgets/SearchBox.vue'
 import TrendingCard from '@/shared/components/widgets/TrendingCard.vue'
 import WhoToFollowCard from '@/shared/components/widgets/WhoToFollowCard.vue'
+import { useAuthStore } from '@/domains/auth/presentation/stores/authStore'
 import { useRoute } from 'vue-router'
 const route = useRoute()
+const authStore = useAuthStore()
 </script>
 
 <template>
@@ -12,7 +14,7 @@ const route = useRoute()
     <SearchBox v-if="route.name !== 'search'" />
     <AdvertisementCard />
     <TrendingCard />
-    <WhoToFollowCard />
+    <WhoToFollowCard v-if="authStore.currentUser" />
   </div>
 </template>
 

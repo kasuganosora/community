@@ -26,12 +26,14 @@ const authStore = useAuthStore()
 const { openAccount } = useUiChrome()
 
 // Specific labels for what's behind each tab (HIG: name tabs for content).
-const tabs = [
+// Guests keep Home and the separate sign-in control; the other tabs need a session.
+const allTabs = [
   { value: 'home', label: t('shared.MobileTabBar.s4'), icon: 'home', iconActive: 'home-filled', to: '/' },
   { value: 'explore', label: t('shared.MobileTabBar.s5'), icon: 'search', iconActive: 'search', to: '/explore' },
   { value: 'notifications', label: t('shared.MobileTabBar.s6'), icon: 'notification', iconActive: 'notification-filled', to: '/notifications' },
   { value: 'messages', label: t('shared.MobileTabBar.s7'), icon: 'mail', iconActive: 'mail-filled', to: '/messages' },
 ]
+const tabs = computed(() => authStore.currentUser ? allTabs : allTabs.filter(tab => tab.value === 'home'))
 
 const active = computed(() => {
   const section = activeNavSection(route.path, authStore.currentUser?.username)

@@ -42,21 +42,25 @@ function goHome() {
   router.push({ name: 'home' }).catch(() => {})
 }
 
-// Use computed to make navItems reactive based on currentUser
-const navItems = computed(() => [
-  { value: 'home', label: t('shared.LeftSidebar.s8'), icon: 'home', iconActive: 'home-filled', route: '/' },
-  { value: 'explore', label: t('shared.LeftSidebar.s9'), icon: 'search', iconActive: 'search', route: '/explore' },
-  { value: 'notifications', label: t('shared.LeftSidebar.s10'), icon: 'notification', iconActive: 'notification-filled', route: '/notifications' },
-  { value: 'announcements', label: t('shared.LeftSidebar.s11'), icon: 'loudspeaker', iconActive: 'loudspeaker-filled', route: '/announcements' },
-  { value: 'messages', label: t('shared.LeftSidebar.s12'), icon: 'mail', iconActive: 'mail-filled', route: '/messages' },
-  { value: 'groups', label: t('shared.LeftSidebar.s13'), icon: 'usergroup', iconActive: 'usergroup', route: '/groups' },
-  { value: 'bookmarks', label: t('shared.LeftSidebar.s14'), icon: 'bookmark', iconActive: 'bookmark-filled', route: '/bookmarks' },
-  { value: 'history', label: t('history.HistoryPage.title'), icon: 'time', iconActive: 'time-filled', route: '/history' },
-  { value: 'lists', label: t('shared.LeftSidebar.s15'), icon: 'view-list', iconActive: 'view-list', route: '/lists' },
-  { value: 'profile', label: t('shared.LeftSidebar.s16'), icon: 'user-circle', iconActive: 'user-circle-filled', route: authStore.currentUser ? `/@${authStore.currentUser.username}` : '/login' },
-  ...(adminEntry(authStore.currentUser) ? [{ value: 'admin', label: t('shared.LeftSidebar.s17'), icon: 'dashboard', iconActive: 'dashboard', route: adminEntry(authStore.currentUser)! }] : []),
-  { value: 'settings', label: t('shared.LeftSidebar.s18'), icon: 'setting', iconActive: 'setting-filled', route: '/settings' },
-])
+// Use computed to make navItems reactive based on currentUser.
+// Guests only get Home; every other destination requires a session.
+const navItems = computed(() => {
+  const items = [
+    { value: 'home', label: t('shared.LeftSidebar.s8'), icon: 'home', iconActive: 'home-filled', route: '/' },
+    { value: 'explore', label: t('shared.LeftSidebar.s9'), icon: 'search', iconActive: 'search', route: '/explore' },
+    { value: 'notifications', label: t('shared.LeftSidebar.s10'), icon: 'notification', iconActive: 'notification-filled', route: '/notifications' },
+    { value: 'announcements', label: t('shared.LeftSidebar.s11'), icon: 'loudspeaker', iconActive: 'loudspeaker-filled', route: '/announcements' },
+    { value: 'messages', label: t('shared.LeftSidebar.s12'), icon: 'mail', iconActive: 'mail-filled', route: '/messages' },
+    { value: 'groups', label: t('shared.LeftSidebar.s13'), icon: 'usergroup', iconActive: 'usergroup', route: '/groups' },
+    { value: 'bookmarks', label: t('shared.LeftSidebar.s14'), icon: 'bookmark', iconActive: 'bookmark-filled', route: '/bookmarks' },
+    { value: 'history', label: t('history.HistoryPage.title'), icon: 'time', iconActive: 'time-filled', route: '/history' },
+    { value: 'lists', label: t('shared.LeftSidebar.s15'), icon: 'view-list', iconActive: 'view-list', route: '/lists' },
+    { value: 'profile', label: t('shared.LeftSidebar.s16'), icon: 'user-circle', iconActive: 'user-circle-filled', route: authStore.currentUser ? `/@${authStore.currentUser.username}` : '/login' },
+    ...(adminEntry(authStore.currentUser) ? [{ value: 'admin', label: t('shared.LeftSidebar.s17'), icon: 'dashboard', iconActive: 'dashboard', route: adminEntry(authStore.currentUser)! }] : []),
+    { value: 'settings', label: t('shared.LeftSidebar.s18'), icon: 'setting', iconActive: 'setting-filled', route: '/settings' },
+  ]
+  return authStore.currentUser ? items : items.filter(item => item.value === 'home')
+})
 
 // Segment-aware: a status page under /@me/status/… used to light up 个人主页.
 const activeItem = computed(() => activeNavSection(route.path, authStore.currentUser?.username))
@@ -118,7 +122,7 @@ async function handleLogout() {
     </nav>
 
     <!-- Post Button -->
-    <div class="sidebar-post">
+    <div v-if="authStore.currentUser" class="sidebar-post">
       <button
         class="btn btn--primary btn--lg post-btn"
         data-shot="compose"

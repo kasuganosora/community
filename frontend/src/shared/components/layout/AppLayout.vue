@@ -71,6 +71,7 @@ useKeyboardInset()
 
     <!-- Mobile chrome: floating compose button + translucent tab bar -->
     <button
+      v-if="authStore.currentUser"
       class="app-fab"
       :class="{ 'app-fab--hidden': fabHidden }"
       type="button"
