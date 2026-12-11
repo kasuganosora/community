@@ -15,12 +15,14 @@ import (
 
 // Resolve decides the status code and <head> for a frontend path.
 //
-// Public profiles, tags, posts, the homepage, and about are indexable:
-// title, description, Open Graph / Twitter cards, and a canonical URL, and
-// no robots noindex. Missing profiles, tags, and posts are a real HTTP 404
-// (not a 200 shell that search engines treat as a soft 404). Admin,
-// settings, and other signed-in surfaces stay noindex. A nil database keeps
-// the previous shell for entity URLs so the process can still boot.
+// Profiles, tags, and posts a guest can actually open are indexable when
+// they are not private: public and unlisted posts, local accounts, and
+// remote accounts mirrored here. Followers-only and direct posts, boosts,
+// sign-in-only content, banned or deleted accounts, an account's own
+// noindex opt-out, and signed-in surfaces (login, settings, admin) stay
+// out of the index. Missing profiles, tags, and posts are a real HTTP 404
+// (not a 200 shell that search engines treat as a soft 404). A nil database
+// keeps the previous shell for entity URLs so the process can still boot.
 func Resolve(conn *gorm.DB, requestPath string) Document {
 	p := cleanPath(requestPath)
 	site := siteName()
@@ -60,6 +62,11 @@ func Resolve(conn *gorm.DB, requestPath string) Document {
 			return Document{Code: 200}
 		}
 		return resolveStatus(conn, base, site, arg.acct, arg.id)
+	case routeNote:
+		if conn == nil {
+			return Document{Code: 200}
+		}
+		return resolveNote(conn, base, site, arg.name)
 	case routeCollection:
 		if conn == nil {
 			return Document{Code: 200}
@@ -85,6 +92,7 @@ const (
 	routeTag
 	routeProfile
 	routeStatus
+	routeNote
 	routeCollection
 )
 
@@ -118,9 +126,13 @@ func classify(p string) (routeKind, routeArg) {
 	case "admin", "settings", "login", "register", "notifications", "messages", "bookmarks", "bookmark_folders", "history", "lists", "search", "appeal", "groups":
 		return routePrivate, routeArg{}
 	case "notes":
-		// ActivityPub owns /notes/:id. If the shell is still asked for one,
-		// do not pretend the post is missing.
-		return routeBare, routeArg{}
+		// ActivityPub owns /notes/:id and redirects browsers to the post.
+		// If the shell is still asked for one, follow that post instead of
+		// answering 404 for an id this process has not stored.
+		if len(parts) == 2 && parts[1] != "" {
+			return routeNote, routeArg{name: parts[1]}
+		}
+		return routePrivate, routeArg{}
 	case "tags":
 		if len(parts) != 2 || strings.Trim(parts[1], "#") == "" {
 			return routeNotFound, routeArg{}
@@ -355,16 +367,15 @@ func plainNote(account *models.Account) string {
 	return htmlsafe.PlainText(htmlsafe.Sanitize(account.Note))
 }
 
-// profileIndexable is the sitemap rule for a local account: visitors can
-// see it, and the account has not opted out of indexing.
+// profileIndexable reports whether a guest-visible profile may be indexed.
+// Local and remote mirrors use the same rule. The sitemap still lists local
+// profiles only. An account's own NoIndex opt-out, a sign-in wall, a ban,
+// or a deletion request keeps the page out.
 func profileIndexable(account *models.Account) bool {
 	if account == nil || account.IsBan || account.DeletionRequestedAt != nil || account.NoIndex || account.RequireSigninToView {
 		return false
 	}
-	if !guestCanSee(account) {
-		return false
-	}
-	return account.Domain == nil
+	return guestCanSee(account)
 }
 
 func guestCanSee(account *models.Account) bool {
@@ -442,10 +453,77 @@ func resolveStatus(conn *gorm.DB, base, site, acct string, id uint64) Document {
 	if status.Visibility == models.StatusVisibilityPrivate || status.Visibility == models.StatusVisibilityDirect {
 		return notFound(site)
 	}
-	return statusDoc(base, site, &status, shown)
+	conceal, err := authorWithheld(conn, account)
+	if err != nil {
+		return Document{Code: 200}
+	}
+	if shown.Account != nil && shown.Account.Id != account.Id {
+		shownConceal, shownErr := authorWithheld(conn, shown.Account)
+		if shownErr != nil {
+			return Document{Code: 200}
+		}
+		conceal = conceal || shownConceal
+	}
+	return statusDoc(base, site, &status, shown, conceal)
 }
 
-func statusDoc(base, site string, requested, shown *models.Status) Document {
+// authorWithheld reports that the public head must not quote this author.
+// A suspended acct domain, or a suspension that covers only the cached actor
+// host, is the same withholding the profile document already applies. The
+// status URL stays HTTP 200 so a signed-in viewer can still open the shell.
+func authorWithheld(conn *gorm.DB, account *models.Account) (bool, error) {
+	if account == nil {
+		return false, nil
+	}
+	domain := ""
+	if account.Domain != nil {
+		domain = *account.Domain
+	}
+	blocked, _, err := models.NodeSuspension(conn, domain)
+	if err != nil || blocked {
+		return blocked, err
+	}
+	origin := models.AccountOriginHost(account)
+	originBlocked, _, err := models.NodeSuspension(conn, origin)
+	if err != nil || !originBlocked || strings.EqualFold(origin, domain) {
+		return false, err
+	}
+	return true, nil
+}
+
+// resolveNote applies the target post's indexability to a /notes/:id alias.
+// An id this server has not stored stays HTTP 200: ActivityPub owns the
+// path, and a 404 shell would claim the post is missing.
+func resolveNote(conn *gorm.DB, base, site, id string) Document {
+	if id == "" || strings.ContainsAny(id, " /?#") {
+		return noteUnresolved(site)
+	}
+	var status models.Status
+	err := conn.Preload("Account").
+		Where("local_object_uri = ? AND deleted_at IS NULL AND scheduled_at IS NULL", base+"/notes/"+id).
+		First(&status).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return noteUnresolved(site)
+	}
+	if err != nil || status.Account == nil {
+		return Document{Code: 200}
+	}
+	acct := status.Account.Username
+	if status.Account.Domain != nil && *status.Account.Domain != "" {
+		acct += "@" + *status.Account.Domain
+	}
+	return resolveStatus(conn, base, site, acct, status.Id)
+}
+
+func noteUnresolved(site string) Document {
+	return Document{Code: 200, Meta: Meta{
+		Title:    site,
+		SiteName: site,
+		NoIndex:  true,
+	}}
+}
+
+func statusDoc(base, site string, requested, shown *models.Status, conceal bool) Document {
 	author := shown.Account
 	if author == nil {
 		author = requested.Account
@@ -468,9 +546,11 @@ func statusDoc(base, site string, requested, shown *models.Status) Document {
 		Canonical: canonical,
 		Type:      "article",
 		SiteName:  site,
-		NoIndex:   !statusIndexable(requested, shown),
+		NoIndex:   conceal || !statusIndexable(requested, shown),
 	}
-	if !statusTextHidden(requested, shown) {
+	if conceal {
+		meta.Description = "Post on " + site + "."
+	} else if !statusTextHidden(requested, shown) {
 		text := excerpt(statusPlain(shown), 200)
 		meta.Description = text
 		meta.Title = statusTitle(name, text, site)
@@ -480,7 +560,7 @@ func statusDoc(base, site string, requested, shown *models.Status) Document {
 	} else {
 		meta.Description = "This post is only visible after signing in."
 	}
-	if meta.Image == "" && author != nil && statusIndexable(requested, shown) {
+	if meta.Image == "" && author != nil && !conceal && statusIndexable(requested, shown) {
 		meta.Image = absoluteResource(base, first(author.Avatar, author.Header))
 	}
 	return Document{Code: 200, Meta: meta}
@@ -515,24 +595,31 @@ func statusTextHidden(requested, shown *models.Status) bool {
 	if shown.Account != nil && shown.Account.RequireSigninToView {
 		return true
 	}
-	if !guestCanSee(requested.Account) || !guestCanSee(shown.Account) {
-		return true
-	}
-	return false
+	// "none" hides every post from logged-out visitors. "local" still serves
+	// a remote post permalink, so that page is not treated as a sign-in wall.
+	return moderation.Current().UGCVisibilityForVisitor == moderation.UGCNone
+}
+
+func indexableVisibility(v uint8) bool {
+	return v == models.StatusVisibilityPublic || v == models.StatusVisibilityUnlisted
 }
 
 func statusIndexable(requested, shown *models.Status) bool {
 	if statusTextHidden(requested, shown) {
 		return false
 	}
-	if requested.Visibility != models.StatusVisibilityPublic || shown.Visibility != models.StatusVisibilityPublic {
+	if !indexableVisibility(requested.Visibility) || !indexableVisibility(shown.Visibility) {
 		return false
 	}
+	// A boost repeats the original. The original's own page carries the index.
 	if requested.ReblogId != nil && *requested.ReblogId > 0 {
 		return false
 	}
 	author := shown.Account
-	if author == nil || author.Domain != nil || author.NoIndex || author.IsBan {
+	if author == nil {
+		author = requested.Account
+	}
+	if author == nil || author.NoIndex || author.IsBan || author.DeletionRequestedAt != nil {
 		return false
 	}
 	return true

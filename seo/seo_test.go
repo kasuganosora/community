@@ -408,6 +408,252 @@ func TestLocalLoginBanIsUnavailableLikeAccountBan(t *testing.T) {
 	require.Contains(t, string(raw), "/@healthy")
 }
 
+func TestNonPrivateGuestVisibleContentIsIndexable(t *testing.T) {
+	restore := useExampleSite(t)
+	defer restore()
+	conn := openSEO(t)
+	policy := moderation.SetForTesting(moderation.Snapshot{UGCVisibilityForVisitor: moderation.UGCAll})
+	defer policy()
+
+	alice := makeAccount(t, conn, 1, "alice", func(a *models.Account) { a.DisplayName = "Alice" })
+	makeStatus(t, conn, 10, alice.Id, models.StatusVisibilityPublic, "local-public-body")
+	makeStatus(t, conn, 11, alice.Id, models.StatusVisibilityUnlisted, "local-unlisted-body")
+	makeStatus(t, conn, 12, alice.Id, models.StatusVisibilityPrivate, "local-followers-body")
+	makeStatus(t, conn, 13, alice.Id, models.StatusVisibilityDirect, "local-direct-body")
+	require.NoError(t, conn.Model(&models.Status{}).Where("id = ?", 10).UpdateColumn("local_object_uri", "https://social.example/notes/public-note").Error)
+	require.NoError(t, conn.Model(&models.Status{}).Where("id = ?", 11).UpdateColumn("local_object_uri", "https://social.example/notes/unlisted-note").Error)
+	require.NoError(t, conn.Model(&models.Status{}).Where("id = ?", 12).UpdateColumn("local_object_uri", "https://social.example/notes/followers-note").Error)
+
+	makeAccount(t, conn, 2, "booster", nil)
+	makeStatus(t, conn, 20, 2, models.StatusVisibilityPublic, "")
+	require.NoError(t, conn.Model(&models.Status{}).Where("id = ?", 20).UpdateColumn("reblog_id", 10).Error)
+	require.NoError(t, conn.Model(&models.Status{}).Where("id = ?", 20).UpdateColumn("local_object_uri", "https://social.example/notes/boost-note").Error)
+	makeStatus(t, conn, 21, 2, models.StatusVisibilityUnlisted, "")
+	require.NoError(t, conn.Model(&models.Status{}).Where("id = ?", 21).UpdateColumn("reblog_id", 11).Error)
+
+	makeAccount(t, conn, 3, "quiet", func(a *models.Account) { a.NoIndex = true })
+	makeStatus(t, conn, 30, 3, models.StatusVisibilityPublic, "opted-out-body")
+	makeStatus(t, conn, 31, 3, models.StatusVisibilityUnlisted, "opted-out-unlisted-body")
+
+	remoteDomain := "remote.example"
+	makeAccount(t, conn, 4, "erin", func(a *models.Account) {
+		a.Domain = &remoteDomain
+		a.DisplayName = "Erin"
+		a.Note = "remote-profile-note"
+	})
+	makeStatus(t, conn, 40, 4, models.StatusVisibilityPublic, "remote-public-body")
+	makeStatus(t, conn, 41, 4, models.StatusVisibilityUnlisted, "remote-unlisted-body")
+	makeStatus(t, conn, 42, 4, models.StatusVisibilityPrivate, "remote-followers-body")
+	makeStatus(t, conn, 43, 4, models.StatusVisibilityDirect, "remote-direct-body")
+	origin := "https://origin.example/notes/abc"
+	makeStatus(t, conn, 44, 4, models.StatusVisibilityPublic, "remote-canonical-body")
+	require.NoError(t, conn.Model(&models.Status{}).Where("id = ?", 44).UpdateColumn("origin_url", origin).Error)
+
+	optOutDomain := "optout.example"
+	makeAccount(t, conn, 5, "nora", func(a *models.Account) {
+		a.Domain = &optOutDomain
+		a.NoIndex = true
+		a.Note = "opted-out-remote-note"
+	})
+	makeStatus(t, conn, 50, 5, models.StatusVisibilityPublic, "opted-out-remote-body")
+
+	signinDomain := "signin.example"
+	makeAccount(t, conn, 6, "ada", func(a *models.Account) {
+		a.Domain = &signinDomain
+		a.RequireSigninToView = true
+	})
+	makeStatus(t, conn, 60, 6, models.StatusVisibilityPublic, "remote-signin-body")
+
+	when := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	makeAccount(t, conn, 7, "gone", func(a *models.Account) { a.DeletionRequestedAt = &when })
+	makeStatus(t, conn, 70, 7, models.StatusVisibilityPublic, "deleted-account-body")
+
+	publicPost := Resolve(conn, "/@alice/status/10")
+	require.Equal(t, 200, publicPost.Code)
+	require.False(t, publicPost.Meta.NoIndex)
+	require.Contains(t, publicPost.Meta.Description, "local-public-body")
+	require.Equal(t, "https://social.example/@alice/status/10", publicPost.Meta.Canonical)
+	require.NotContains(t, string(Inject([]byte(shell), publicPost)), `name="robots"`)
+
+	unlisted := Resolve(conn, "/@alice/11")
+	require.Equal(t, 200, unlisted.Code)
+	require.False(t, unlisted.Meta.NoIndex)
+	require.Contains(t, unlisted.Meta.Description, "local-unlisted-body")
+	require.Equal(t, "https://social.example/@alice/status/11", unlisted.Meta.Canonical)
+	require.NotContains(t, string(Inject([]byte(shell), unlisted)), "noindex")
+
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/@alice/status/12", "local-followers-body"},
+		{"/@alice/status/13", "local-direct-body"},
+		{"/@erin@remote.example/status/42", "remote-followers-body"},
+		{"/@erin@remote.example/status/43", "remote-direct-body"},
+		{"/@gone/status/70", "deleted-account-body"},
+	} {
+		doc := Resolve(conn, tc.path)
+		html := string(Inject([]byte(shell), doc))
+		require.Equal(t, 404, doc.Code, tc.path)
+		require.True(t, doc.Meta.NoIndex, tc.path)
+		require.NotContains(t, html, tc.body)
+	}
+
+	boost := Resolve(conn, "/@booster/status/20")
+	require.Equal(t, 200, boost.Code)
+	require.True(t, boost.Meta.NoIndex)
+	require.Contains(t, string(Inject([]byte(shell), boost)), `name="robots" content="noindex"`)
+	unlistedBoost := Resolve(conn, "/@booster/status/21")
+	require.Equal(t, 200, unlistedBoost.Code)
+	require.True(t, unlistedBoost.Meta.NoIndex)
+
+	optedOut := Resolve(conn, "/@quiet")
+	require.Equal(t, 200, optedOut.Code)
+	require.True(t, optedOut.Meta.NoIndex)
+	optedOutPost := Resolve(conn, "/@quiet/status/30")
+	require.Equal(t, 200, optedOutPost.Code)
+	require.True(t, optedOutPost.Meta.NoIndex)
+	require.Contains(t, string(Inject([]byte(shell), optedOutPost)), `name="robots" content="noindex"`)
+	require.True(t, Resolve(conn, "/@quiet/status/31").Meta.NoIndex)
+
+	profile := Resolve(conn, "/@erin@remote.example")
+	require.Equal(t, 200, profile.Code)
+	require.False(t, profile.Meta.NoIndex)
+	require.Contains(t, profile.Meta.Description, "remote-profile-note")
+	require.Equal(t, "https://social.example/@erin@remote.example", profile.Meta.Canonical)
+	require.NotContains(t, string(Inject([]byte(shell), profile)), "noindex")
+
+	remotePost := Resolve(conn, "/@erin@remote.example/status/40")
+	require.Equal(t, 200, remotePost.Code)
+	require.False(t, remotePost.Meta.NoIndex)
+	require.Contains(t, remotePost.Meta.Description, "remote-public-body")
+	require.Equal(t, "https://social.example/@erin@remote.example/status/40", remotePost.Meta.Canonical, "no origin web URL is stored, so the canonical stays on this site")
+
+	remoteUnlisted := Resolve(conn, "/@erin@remote.example/status/41")
+	require.Equal(t, 200, remoteUnlisted.Code)
+	require.False(t, remoteUnlisted.Meta.NoIndex)
+	require.Contains(t, remoteUnlisted.Meta.Description, "remote-unlisted-body")
+
+	canonicalOffSite := Resolve(conn, "/@erin@remote.example/status/44")
+	require.Equal(t, 200, canonicalOffSite.Code)
+	require.False(t, canonicalOffSite.Meta.NoIndex)
+	require.Equal(t, origin, canonicalOffSite.Meta.Canonical)
+	require.Contains(t, string(Inject([]byte(shell), canonicalOffSite)), `<link rel="canonical" href="`+origin+`" />`)
+	require.NotContains(t, string(Inject([]byte(shell), canonicalOffSite)), "noindex")
+
+	require.Equal(t, 200, Resolve(conn, "/@nora@optout.example").Code)
+	require.True(t, Resolve(conn, "/@nora@optout.example").Meta.NoIndex)
+	noraPost := Resolve(conn, "/@nora@optout.example/status/50")
+	require.Equal(t, 200, noraPost.Code)
+	require.True(t, noraPost.Meta.NoIndex)
+	require.Contains(t, string(Inject([]byte(shell), noraPost)), "noindex")
+	adaPost := Resolve(conn, "/@ada@signin.example/status/60")
+	require.Equal(t, 200, adaPost.Code)
+	require.True(t, adaPost.Meta.NoIndex)
+	require.NotContains(t, adaPost.Meta.Description, "remote-signin-body")
+
+	note := Resolve(conn, "/notes/public-note")
+	require.Equal(t, 200, note.Code)
+	require.Equal(t, publicPost.Meta.NoIndex, note.Meta.NoIndex)
+	require.False(t, note.Meta.NoIndex)
+	require.Equal(t, publicPost.Meta.Canonical, note.Meta.Canonical)
+	require.Contains(t, note.Meta.Description, "local-public-body")
+	unlistedNote := Resolve(conn, "/notes/unlisted-note")
+	require.False(t, unlistedNote.Meta.NoIndex)
+	require.Equal(t, unlisted.Meta.Canonical, unlistedNote.Meta.Canonical)
+	followersNote := Resolve(conn, "/notes/followers-note")
+	require.Equal(t, 404, followersNote.Code)
+	require.True(t, followersNote.Meta.NoIndex)
+	require.NotContains(t, string(Inject([]byte(shell), followersNote)), "local-followers-body")
+	boostNote := Resolve(conn, "/notes/boost-note")
+	require.Equal(t, 200, boostNote.Code)
+	require.True(t, boostNote.Meta.NoIndex)
+	missingNote := Resolve(conn, "/notes/missing-note")
+	require.Equal(t, 200, missingNote.Code)
+	require.True(t, missingNote.Meta.NoIndex)
+
+	for _, path := range []string{"/login", "/settings", "/admin", "/@alice/followers", "/@erin@remote.example/following"} {
+		doc := Resolve(conn, path)
+		require.Equal(t, 200, doc.Code, path)
+		require.True(t, doc.Meta.NoIndex, path)
+	}
+
+	localOnly := moderation.SetForTesting(moderation.Snapshot{UGCVisibilityForVisitor: moderation.UGCLocal})
+	localProfile := Resolve(conn, "/@alice")
+	require.False(t, localProfile.Meta.NoIndex)
+	require.False(t, Resolve(conn, "/@alice/status/11").Meta.NoIndex)
+	require.True(t, Resolve(conn, "/@erin@remote.example").Meta.NoIndex)
+	require.NotContains(t, Resolve(conn, "/@erin@remote.example").Meta.Description, "remote-profile-note")
+	// A logged-out visitor can still open a remote post permalink in local mode.
+	localRemotePost := Resolve(conn, "/@erin@remote.example/status/40")
+	require.Equal(t, 200, localRemotePost.Code)
+	require.False(t, localRemotePost.Meta.NoIndex)
+	require.Contains(t, localRemotePost.Meta.Description, "remote-public-body")
+	localOnly()
+
+	closed := moderation.SetForTesting(moderation.Snapshot{UGCVisibilityForVisitor: moderation.UGCNone})
+	closedPost := Resolve(conn, "/@alice/status/10")
+	require.True(t, closedPost.Meta.NoIndex)
+	require.NotContains(t, closedPost.Meta.Description, "local-public-body")
+	closedRemote := Resolve(conn, "/@erin@remote.example/status/41")
+	require.True(t, closedRemote.Meta.NoIndex)
+	require.NotContains(t, closedRemote.Meta.Description, "remote-unlisted-body")
+	require.True(t, Resolve(conn, "/@alice").Meta.NoIndex)
+	require.True(t, Resolve(conn, "/@erin@remote.example").Meta.NoIndex)
+	closed()
+
+	systemsettings.Set(moderation.KeyBlockedHosts, []string{"blocked.example"})
+	moderation.Invalidate()
+	t.Cleanup(func() {
+		systemsettings.Set(moderation.KeyBlockedHosts, []string{})
+		moderation.Invalidate()
+	})
+	blockedDomain := "blocked.example"
+	makeAccount(t, conn, 8, "bea", func(a *models.Account) {
+		a.Domain = &blockedDomain
+		a.Note = "blocked-profile-note"
+	})
+	makeStatus(t, conn, 80, 8, models.StatusVisibilityPublic, "blocked-domain-body")
+	blockedProfile := Resolve(conn, "/@bea@blocked.example")
+	require.Equal(t, 404, blockedProfile.Code)
+	blockedPost := Resolve(conn, "/@bea@blocked.example/status/80")
+	blockedHTML := string(Inject([]byte(shell), blockedPost))
+	require.Equal(t, 200, blockedPost.Code)
+	require.True(t, blockedPost.Meta.NoIndex)
+	require.NotContains(t, blockedHTML, "blocked-domain-body")
+	require.NotContains(t, blockedPost.Meta.Description, "blocked-domain-body")
+
+	// The acct domain is visible, but the cached actor host is suspended.
+	// The profile stays up without the biography and stays out of the index.
+	// The post follows that: no body in the head, and noindex.
+	originDomain := "mirror.example"
+	makeAccount(t, conn, 9, "cleo", func(a *models.Account) {
+		a.Domain = &originDomain
+		a.OriginId = "https://blocked.example/users/cleo"
+		a.Note = "origin-blocked-note"
+	})
+	makeStatus(t, conn, 90, 9, models.StatusVisibilityPublic, "origin-blocked-body")
+	originProfile := Resolve(conn, "/@cleo@mirror.example")
+	require.Equal(t, 200, originProfile.Code)
+	require.True(t, originProfile.Meta.NoIndex)
+	require.NotContains(t, originProfile.Meta.Description, "origin-blocked-note")
+	originPost := Resolve(conn, "/@cleo@mirror.example/status/90")
+	require.Equal(t, 200, originPost.Code)
+	require.True(t, originPost.Meta.NoIndex)
+	require.NotContains(t, originPost.Meta.Description, "origin-blocked-body")
+	require.NotContains(t, string(Inject([]byte(shell), originPost)), "origin-blocked-body")
+
+	resetSitemap(t)
+	raw, err := Body(context.Background())
+	require.NoError(t, err)
+	xml := string(raw)
+	require.NotContains(t, xml, "/status/")
+	require.NotContains(t, xml, "/notes/")
+	require.NotContains(t, xml, "@erin")
+	require.NotContains(t, xml, "@nora")
+	require.Contains(t, xml, "https://social.example/@alice")
+}
+
 func TestBoostMetadataDoesNotExposeUnavailableOriginalAuthor(t *testing.T) {
 	defer useExampleSite(t)()
 	for _, state := range []string{"suspended", "deleting", "deleted"} {
