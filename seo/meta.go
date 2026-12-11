@@ -10,8 +10,9 @@ import (
 )
 
 // Meta is the document head for one public URL. Empty fields are omitted.
-// NoIndex is set only for surfaces that must stay out of search results
-// (admin, settings, private pages, opted-out profiles, hidden tags).
+// NoIndex is set only for surfaces that must stay out of search results:
+// admin, settings, login, followers-only and direct posts, boosts,
+// sign-in-only content, opted-out profiles, and hidden tags.
 type Meta struct {
 	Title       string
 	Description string

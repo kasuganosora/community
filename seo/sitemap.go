@@ -25,7 +25,9 @@ const (
 
 // profileLimit and tagLimit are the wave-1 caps: the most-posted public
 // local accounts, and the most recently used local hashtags. Individual
-// status URLs are intentionally absent.
+// posts, /notes/ aliases, and remote profile mirrors are intentionally
+// absent. A guest can still index those pages from links when they are
+// not marked noindex.
 var (
 	profileLimit = defaultProfileLimit
 	tagLimit     = defaultTagLimit
