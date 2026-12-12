@@ -7,3 +7,6 @@ other="[{{.SiteName}}] Verify your email address"
 [recover_password_verify_email_subject]
 other="[{{.SiteName}}] Reset your password"
 
+[change_email_subject]
+other="[{{.SiteName}}] Confirm your new email address"
+

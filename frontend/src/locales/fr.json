@@ -3032,6 +3032,20 @@
       "s8": "Échec de la modification",
       "s9": "Le mot de passe actuel est incorrect"
     },
+    "EmailChange": {
+      "title": "Modifier l’e-mail",
+      "password": "Mot de passe actuel",
+      "email": "Nouvel e-mail",
+      "confirm": "Confirmer le nouvel e-mail",
+      "hint": "Un message de confirmation est envoyé à la nouvelle adresse. L’adresse actuelle reste en vigueur jusqu’à la confirmation.",
+      "required": "Saisis le nouvel e-mail deux fois",
+      "invalid": "Cette adresse e-mail ne semble pas valide",
+      "mismatch": "Les adresses e-mail ne correspondent pas",
+      "submit": "Modifier l’e-mail",
+      "submitting": "Envoi…",
+      "sent": "Confirmation envoyée. L’adresse actuelle reste en vigueur jusqu’à la confirmation.",
+      "failed": "Impossible de modifier l’e-mail"
+    },
     "ProfileSettingsForm": {
       "s1": "Envoi…",
       "s2": "Changer l’avatar",
@@ -3766,6 +3780,8 @@
     "emailBlocked": "Ce fournisseur d’e-mail n’est pas autorisé.",
     "usernameInvalid": "Le nom d’utilisateur ne peut contenir que des lettres, des chiffres et des tirets bas (20 caractères max.).",
     "emailInvalid": "Adresse e-mail invalide.",
+      "emailUnchanged": "Le nouvel e-mail est identique à l’adresse actuelle.",
+      "emailsMismatch": "Les adresses e-mail ne correspondent pas.",
     "passwordTooShort": "Le mot de passe est trop court (8 caractères minimum).",
     "usernameTaken": "Ce nom d’utilisateur est déjà pris.",
     "usernameReserved": "Ce nom d’utilisateur est réservé.",

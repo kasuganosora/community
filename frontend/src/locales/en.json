@@ -3032,6 +3032,20 @@
       "s8": "Change failed",
       "s9": "Current password is incorrect"
     },
+    "EmailChange": {
+      "title": "Change email",
+      "password": "Current password",
+      "email": "New email",
+      "confirm": "Confirm new email",
+      "hint": "A confirmation message is sent to the new address. The current address stays in effect until you confirm.",
+      "required": "Enter the new email twice",
+      "invalid": "That email address doesn’t look valid",
+      "mismatch": "The email addresses don’t match",
+      "submit": "Change email",
+      "submitting": "Submitting…",
+      "sent": "Confirmation sent. The current address stays in effect until you confirm.",
+      "failed": "Couldn’t change email"
+    },
     "ProfileSettingsForm": {
       "s1": "Uploading…",
       "s2": "Change avatar",
@@ -3766,6 +3780,8 @@
     "emailBlocked": "This email provider isn’t allowed.",
     "usernameInvalid": "Usernames may only contain letters, numbers and underscores (up to 20 characters).",
     "emailInvalid": "Invalid email address.",
+      "emailUnchanged": "The new email is the same as the current one.",
+      "emailsMismatch": "The email addresses don’t match.",
     "passwordTooShort": "The password is too short (at least 8 characters).",
     "usernameTaken": "This username is already taken.",
     "usernameReserved": "This username is reserved.",

@@ -3032,6 +3032,20 @@
       "s8": "修改失败",
       "s9": "当前密码不正确"
     },
+    "EmailChange": {
+      "title": "修改邮箱",
+      "password": "当前密码",
+      "email": "新邮箱",
+      "confirm": "确认新邮箱",
+      "hint": "确认邮件会发到新邮箱。完成确认前，当前邮箱保持不变。",
+      "required": "请填写新邮箱，并再输入一次",
+      "invalid": "邮箱格式不对",
+      "mismatch": "两次输入的邮箱不一致",
+      "submit": "修改邮箱",
+      "submitting": "提交中…",
+      "sent": "确认邮件已发送。完成确认前，当前邮箱不会改变。",
+      "failed": "修改失败"
+    },
     "ProfileSettingsForm": {
       "s1": "上传中…",
       "s2": "更换头像",
@@ -3766,6 +3780,8 @@
     "emailBlocked": "不允许使用该邮箱服务商",
     "usernameInvalid": "用户名只能包含字母、数字和下划线（最多 20 个字符）",
     "emailInvalid": "邮箱地址无效",
+      "emailUnchanged": "新邮箱与当前邮箱相同",
+      "emailsMismatch": "两次输入的邮箱不一致",
     "passwordTooShort": "密码太短（至少 8 个字符）",
     "usernameTaken": "该用户名已被使用",
     "usernameReserved": "该用户名为保留名称",

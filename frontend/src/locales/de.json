@@ -3032,6 +3032,20 @@
       "s8": "Ändern fehlgeschlagen",
       "s9": "Aktuelles Passwort ist falsch"
     },
+    "EmailChange": {
+      "title": "E-Mail ändern",
+      "password": "Aktuelles Passwort",
+      "email": "Neue E-Mail",
+      "confirm": "Neue E-Mail bestätigen",
+      "hint": "Die Bestätigung geht an die neue Adresse. Die bisherige Adresse bleibt gültig, bis du sie bestätigst.",
+      "required": "Gib die neue E-Mail zweimal ein",
+      "invalid": "Diese E-Mail-Adresse sieht ungültig aus",
+      "mismatch": "Die E-Mail-Adressen stimmen nicht überein",
+      "submit": "E-Mail ändern",
+      "submitting": "Wird gesendet…",
+      "sent": "Bestätigung gesendet. Die bisherige Adresse bleibt gültig, bis du sie bestätigst.",
+      "failed": "E-Mail konnte nicht geändert werden"
+    },
     "ProfileSettingsForm": {
       "s1": "Wird hochgeladen…",
       "s2": "Avatar ändern",
@@ -3766,6 +3780,8 @@
     "emailBlocked": "Dieser E-Mail-Anbieter ist nicht erlaubt.",
     "usernameInvalid": "Benutzernamen dürfen nur Buchstaben, Ziffern und Unterstriche enthalten (höchstens 20 Zeichen).",
     "emailInvalid": "Ungültige E-Mail-Adresse.",
+      "emailUnchanged": "Die neue E-Mail ist dieselbe wie die aktuelle.",
+      "emailsMismatch": "Die E-Mail-Adressen stimmen nicht überein.",
     "passwordTooShort": "Das Passwort ist zu kurz (mindestens 8 Zeichen).",
     "usernameTaken": "Dieser Benutzername ist bereits vergeben.",
     "usernameReserved": "Dieser Benutzername ist reserviert.",

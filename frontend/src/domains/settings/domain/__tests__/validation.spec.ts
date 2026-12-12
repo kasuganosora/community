@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { validatePasswordChange, validateProfile, validateImageFile } from '../validation'
+import { validatePasswordChange, validateEmailChange, validateProfile, validateImageFile } from '../validation'
 
 describe('validatePasswordChange', () => {
   it('requires the old password, length and matching confirmation', () => {
@@ -8,6 +8,16 @@ describe('validatePasswordChange', () => {
     expect(validatePasswordChange('old', 'newpassword', 'different')).toMatch('不一致')
     expect(validatePasswordChange('samepassword', 'samepassword', 'samepassword')).toMatch('不能与')
     expect(validatePasswordChange('old', 'newpassword', 'newpassword')).toBeNull()
+  })
+})
+
+describe('validateEmailChange', () => {
+  it('requires a password, two matching addresses and a plausible email', () => {
+    expect(validateEmailChange('', 'a@example.test', 'a@example.test')).toMatch('当前密码')
+    expect(validateEmailChange('pw', '', '')).toMatch('新邮箱')
+    expect(validateEmailChange('pw', 'a@example.test', 'b@example.test')).toMatch('不一致')
+    expect(validateEmailChange('pw', 'not-an-email', 'not-an-email')).toMatch('格式')
+    expect(validateEmailChange('pw', ' next@example.test ', 'next@example.test')).toBeNull()
   })
 })
 

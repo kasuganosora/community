@@ -37,6 +37,7 @@ it('preserves the configured API origin and rejects redirects on credential writ
     await accountLifecycleApi.move('tester@example.test', 'fixture', 'fixture')
     await twoFactorApi.setSecurityPin('fixture', 'fixture', 'fixture')
     await userApi.changePassword('fixture', 'fixture')
+    await userApi.requestEmailChange('fixture', 'next@example.test', 'next@example.test')
     await connectionsApi.updateToken('17', { name: 'fixture', scopes: [], password: 'fixture' })
     await connectionsApi.saveHook({ name: 'test', url: origin, secret: 'fixture', events: [], enabled: true }, '7')
     await settingsAdminApi.save('mail', { password: 'fixture' }, [])
@@ -45,7 +46,7 @@ it('preserves the configured API origin and rejects redirects on credential writ
       'POST /api/v1/accounts/session/refresh', 'POST /api/v1/accounts/persistent/revoke',
       'POST /api/v1/auth/passkey/login/finish', 'POST /api/v1/auth/passkey/register/finish',
       'POST /api/v1/accounts/lifecycle/move', 'POST /api/v1/accounts/two_factor/security_pin',
-      'PUT /api/v1/accounts/me/password', 'PATCH /api/v1/settings/tokens/17',
+      'PUT /api/v1/accounts/me/password', 'POST /api/v1/accounts/me/email', 'PATCH /api/v1/settings/tokens/17',
       'PUT /api/v1/settings/webhooks/7', 'PUT /api/v1/admin/settings/mail',
     ])
   } finally {
