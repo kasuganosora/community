@@ -23,6 +23,7 @@ func moderationView() gin.H {
 		"auto_close_registration":           s.AutoCloseRegistration,
 		"registration_auto_closed_at":       systemsettings.GetString(moderation.KeyRegistrationAutoClosedAt, ""),
 		"ugc_visibility_for_visitor":        s.UGCVisibilityForVisitor,
+		"index_remote_content":              s.IndexRemoteContent,
 		"preserved_usernames":               nonNil(s.PreservedUsernames),
 		"sensitive_words":                   nonNil(s.SensitiveWords),
 		"prohibited_words":                  nonNil(s.ProhibitedWords),

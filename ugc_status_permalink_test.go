@@ -72,6 +72,30 @@ func TestVisitorLocalModeReturnsRemoteStatusPermalink(t *testing.T) {
 		require.NotContains(t, missing.Body.String(), "private-remote-body")
 	}
 
+	// The first read can link a stored parent. Compare only after that, so a
+	// difference is the indexing switch and not the backfill.
+	guestBodies := func() map[string]string {
+		t.Helper()
+		out := map[string]string{}
+		for _, prefix := range []string{"/api/v1", "/api/v2"} {
+			for _, path := range []string{
+				fmt.Sprintf("%s/statuses/%d", prefix, child.Id),
+				fmt.Sprintf("%s/statuses/%d/context", prefix, child.Id),
+				fmt.Sprintf("%s/statuses/%d", prefix, hidden.Id),
+			} {
+				res := f.get(path, "")
+				out[path] = res.Body.String()
+			}
+		}
+		return out
+	}
+	off := guestBodies()
+	t.Cleanup(moderation.SetForTesting(moderation.Snapshot{
+		UGCVisibilityForVisitor: moderation.UGCLocal,
+		IndexRemoteContent:      true,
+	}))
+	require.Equal(t, off, guestBodies())
+
 	var linked models.Status
 	require.NoError(t, f.conn.First(&linked, child.Id).Error)
 	require.NotNil(t, linked.InReplyToId)

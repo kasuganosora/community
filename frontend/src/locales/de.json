@@ -1334,7 +1334,9 @@
       "s58": "Regel konnte nicht hinzugefügt werden, bitte erneut versuchen.",
       "s59": "Regel konnte nicht gespeichert werden, bitte erneut versuchen.",
       "s60": "Regel „{0}“ löschen?",
-      "s61": "Regel konnte nicht gelöscht werden, bitte erneut versuchen."
+      "s61": "Regel konnte nicht gelöscht werden, bitte erneut versuchen.",
+      "s62": "Suchmaschinen dürfen Inhalte entfernter Server indexieren",
+      "s63": "Standardmäßig aus. Das ändert nicht, was abgemeldete Besucher auf der Seite oder über öffentliche APIs sehen. Wenn an, dürfen nicht private Spiegelprofile entfernter Server indexiert werden, auch wenn die Sichtbarkeit für Besucher bei „nur dieser Server“ bleibt. Beiträge nur für Folgende, Direktnachrichten, Inhalte mit Anmeldung, gesperrte oder gelöschte Konten, ausgesetzte Domains, die eigene No-Index-Wahl eines Kontos, Boosts sowie Anmelde-, Einstellungs- und Admin-Seiten bleiben außen vor."
     },
     "OverviewAdminPage": {
       "s1": "Community-Übersicht",

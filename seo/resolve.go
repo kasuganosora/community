@@ -17,12 +17,16 @@ import (
 //
 // Profiles, tags, and posts a guest can actually open are indexable when
 // they are not private: public and unlisted posts, local accounts, and
-// remote accounts mirrored here. Followers-only and direct posts, boosts,
-// sign-in-only content, banned or deleted accounts, an account's own
-// noindex opt-out, and signed-in surfaces (login, settings, admin) stay
-// out of the index. Missing profiles, tags, and posts are a real HTTP 404
-// (not a 200 shell that search engines treat as a soft 404). A nil database
-// keeps the previous shell for entity URLs so the process can still boot.
+// remote accounts mirrored here. A separate admin switch may also allow a
+// non-private remote mirror profile to be indexed while visitor visibility
+// stays "local"; that switch does not reveal the page to logged-out
+// visitors. Followers-only and direct posts, boosts, sign-in-only content,
+// the sign-in wall when visitor visibility is "none", banned or deleted
+// accounts, suspended domains, an account's own noindex opt-out, and
+// signed-in surfaces (login, settings, admin) stay out of the index.
+// Missing profiles, tags, and posts are a real HTTP 404 (not a 200 shell
+// that search engines treat as a soft 404). A nil database keeps the
+// previous shell for entity URLs so the process can still boot.
 func Resolve(conn *gorm.DB, requestPath string) Document {
 	p := cleanPath(requestPath)
 	site := siteName()
@@ -367,15 +371,32 @@ func plainNote(account *models.Account) string {
 	return htmlsafe.PlainText(htmlsafe.Sanitize(account.Note))
 }
 
-// profileIndexable reports whether a guest-visible profile may be indexed.
-// Local and remote mirrors use the same rule. The sitemap still lists local
-// profiles only. An account's own NoIndex opt-out, a sign-in wall, a ban,
-// or a deletion request keeps the page out.
+// profileIndexable reports whether a profile may be indexed.
+// Local and remote mirrors use the same guest-visibility rule. The
+// remote-indexing switch is the only exception: a non-private remote mirror
+// may drop noindex while visitor visibility stays "local". The sitemap still
+// lists local profiles only. An account's own NoIndex opt-out, a sign-in
+// requirement, a ban, or a deletion request keeps the page out. The switch
+// never overrides those, and it never opens the "none" sign-in wall.
 func profileIndexable(account *models.Account) bool {
 	if account == nil || account.IsBan || account.DeletionRequestedAt != nil || account.NoIndex || account.RequireSigninToView {
 		return false
 	}
-	return guestCanSee(account)
+	if guestCanSee(account) {
+		return true
+	}
+	return remoteMirrorIndexable(account)
+}
+
+// remoteMirrorIndexable reports that this remote mirror may be indexed even
+// though a logged-out visitor cannot see it. Visitor visibility "none" stays
+// a sign-in wall. A local account is never indexed by this switch.
+func remoteMirrorIndexable(account *models.Account) bool {
+	if account == nil || account.IsLocal() {
+		return false
+	}
+	policy := moderation.Current()
+	return policy.IndexRemoteContent && policy.UGCVisibilityForVisitor == moderation.UGCLocal
 }
 
 func guestCanSee(account *models.Account) bool {

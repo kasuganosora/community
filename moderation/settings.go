@@ -20,7 +20,11 @@ import (
 )
 
 const (
-	KeyUGCVisibilityForVisitor      = "moderation.ugc_visibility_for_visitor"
+	KeyUGCVisibilityForVisitor = "moderation.ugc_visibility_for_visitor"
+	// KeyIndexRemoteContent lets search engines index non-private remote
+	// mirrors. It does not change what a logged-out visitor can see.
+	// Default off.
+	KeyIndexRemoteContent           = "moderation.index_remote_content"
 	KeyPreservedUsernames           = "moderation.preserved_usernames"
 	KeySensitiveWords               = "moderation.sensitive_words"
 	KeyProhibitedWords              = "moderation.prohibited_words"
@@ -54,6 +58,7 @@ const cacheTTL = 30 * time.Second
 // Snapshot is an immutable, compiled view of the moderation settings.
 type Snapshot struct {
 	UGCVisibilityForVisitor      string
+	IndexRemoteContent           bool
 	PreservedUsernames           []string
 	SensitiveWords               []string
 	ProhibitedWords              []string
@@ -115,6 +120,7 @@ func stringsSetting(key string, def []string) []string {
 func build() *Snapshot {
 	s := &Snapshot{
 		UGCVisibilityForVisitor:      NormalizeUGC(systemsettings.GetString(KeyUGCVisibilityForVisitor, UGCAll)),
+		IndexRemoteContent:           systemsettings.GetBool(KeyIndexRemoteContent, false),
 		PreservedUsernames:           NormalizeLines(stringsSetting(KeyPreservedUsernames, DefaultPreservedUsernames)),
 		SensitiveWords:               NormalizeLines(stringsSetting(KeySensitiveWords, nil)),
 		ProhibitedWords:              NormalizeLines(stringsSetting(KeyProhibitedWords, nil)),

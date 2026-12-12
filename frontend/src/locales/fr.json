@@ -1334,7 +1334,9 @@
       "s58": "Impossible d’ajouter la règle, réessayez.",
       "s59": "Impossible d’enregistrer la règle, réessayez.",
       "s60": "Supprimer la règle « {0} » ?",
-      "s61": "Impossible de supprimer la règle, réessayez."
+      "s61": "Impossible de supprimer la règle, réessayez.",
+      "s62": "Autoriser les moteurs de recherche à indexer le contenu distant",
+      "s63": "Désactivé par défaut. Cela ne change pas ce que les visiteurs déconnectés voient sur la page ou via les API publiques. Activé, les profils miroirs distants non privés peuvent être indexés même si la visibilité reste « ce serveur seulement ». Les messages réservés aux abonnés, les messages directs, le contenu qui exige une connexion, les comptes bannis ou supprimés, les domaines suspendus, le choix de ne pas indexer d’un compte, les partages, ainsi que les pages de connexion, de paramètres et d’administration restent exclus."
     },
     "OverviewAdminPage": {
       "s1": "Aperçu de la communauté",

@@ -43,6 +43,100 @@ func TestFilterRemoteUGC(t *testing.T) {
 	require.Nil(t, out)
 }
 
+func TestIndexRemoteContentDoesNotChangeGuestResponses(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevURL := config.C.AppBaseURL
+	prevConfigured := config.AppBaseURLConfigured()
+	config.SetAppBaseURL("https://social.example", true)
+	t.Cleanup(func() { config.SetAppBaseURL(prevURL, prevConfigured) })
+
+	remoteAccount := `{"id":"9","username":"erin","acct":"erin@remote.example","note":"remote-profile-note"}`
+	localAccount := `{"id":"1","username":"alice","acct":"alice","note":"local-profile-note"}`
+	timeline := `[{"id":"1","content":"local-post","account":{"username":"a","acct":"a"}},{"id":"2","content":"remote-post","account":{"username":"b","acct":"b@remote.example"}}]`
+
+	serve := func(mode string, indexRemote bool) *gin.Engine {
+		t.Helper()
+		restore := moderation.SetForTesting(moderation.Snapshot{
+			UGCVisibilityForVisitor: mode,
+			IndexRemoteContent:      indexRemote,
+		})
+		t.Cleanup(restore)
+		app := gin.New()
+		app.GET("/api/v1/accounts/lookup", UGCVisitorGuard(), func(c *gin.Context) {
+			if c.Query("acct") == "alice" {
+				c.Data(http.StatusOK, "application/json; charset=utf-8", []byte(localAccount))
+				return
+			}
+			c.Data(http.StatusOK, "application/json; charset=utf-8", []byte(remoteAccount))
+		})
+		app.GET("/api/v1/timelines/public", UGCVisitorGuard(), func(c *gin.Context) {
+			c.Data(http.StatusOK, "application/json; charset=utf-8", []byte(timeline))
+		})
+		return app
+	}
+	get := func(app *gin.Engine, path string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		app.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		return w
+	}
+
+	var localRobotsOff, localRobotsOn string
+	for _, on := range []bool{false, true} {
+		app := serve(moderation.UGCLocal, on)
+		lookup := get(app, "/api/v1/accounts/lookup?acct=erin@remote.example")
+		require.Equal(t, http.StatusNotFound, lookup.Code, "switch=%v", on)
+		require.NotContains(t, lookup.Body.String(), "remote-profile-note")
+		local := get(app, "/api/v1/accounts/lookup?acct=alice")
+		require.Equal(t, http.StatusOK, local.Code, "switch=%v", on)
+		require.Contains(t, local.Body.String(), "local-profile-note")
+		tl := get(app, "/api/v1/timelines/public")
+		require.Equal(t, http.StatusOK, tl.Code, "switch=%v", on)
+		require.Contains(t, tl.Body.String(), "local-post")
+		require.NotContains(t, tl.Body.String(), "remote-post")
+
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/robots.txt", nil)
+		RobotsTxt(c)
+		if on {
+			localRobotsOn = w.Body.String()
+		} else {
+			localRobotsOff = w.Body.String()
+		}
+	}
+	require.Equal(t, localRobotsOff, localRobotsOn)
+	require.NotContains(t, localRobotsOn, "Disallow: /@")
+	require.Contains(t, localRobotsOn, "Sitemap: https://social.example/sitemap.xml\n")
+
+	var noneOff, noneOn string
+	for _, on := range []bool{false, true} {
+		app := serve(moderation.UGCNone, on)
+		lookup := get(app, "/api/v1/accounts/lookup?acct=erin@remote.example")
+		require.Equal(t, http.StatusUnauthorized, lookup.Code, "switch=%v", on)
+		require.NotContains(t, lookup.Body.String(), "remote-profile-note")
+		local := get(app, "/api/v1/accounts/lookup?acct=alice")
+		require.Equal(t, http.StatusUnauthorized, local.Code, "switch=%v", on)
+		require.NotContains(t, local.Body.String(), "local-profile-note")
+		tl := get(app, "/api/v1/timelines/public")
+		require.Equal(t, http.StatusUnauthorized, tl.Code, "switch=%v", on)
+		require.NotContains(t, tl.Body.String(), "local-post")
+		require.NotContains(t, tl.Body.String(), "remote-post")
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/robots.txt", nil)
+		RobotsTxt(c)
+		if on {
+			noneOn = w.Body.String()
+		} else {
+			noneOff = w.Body.String()
+		}
+	}
+	require.Equal(t, noneOff, noneOn)
+	require.Contains(t, noneOn, "Disallow: /@\n")
+	require.Contains(t, noneOn, "Disallow: /notes\n")
+}
+
 func TestRobotsTxtAdvertisesSitemap(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	prevURL := config.C.AppBaseURL

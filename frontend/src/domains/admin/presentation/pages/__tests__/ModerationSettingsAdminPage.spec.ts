@@ -7,7 +7,7 @@ vi.mock('../../../infrastructure/moderationSettingsApi', async (orig) => ({ ...(
 
 const base = {
   enable_registration: true, email_required_for_signup: true, auto_close_registration: true, moderator_inactivity_limit_days: 7,
-  ugc_visibility_for_visitor: 'all', preserved_usernames: [], sensitive_words: [], prohibited_words: [], prohibited_words_for_name_of_user: [],
+  ugc_visibility_for_visitor: 'all', index_remote_content: false, preserved_usernames: [], sensitive_words: [], prohibited_words: [], prohibited_words_for_name_of_user: [],
   hidden_tags: [], blocked_hosts: [], silenced_hosts: [], media_silenced_hosts: [], environment_locked: [],
 }
 const opts = {}
@@ -31,6 +31,18 @@ describe('registration auto-close toggle', () => {
     await wrapper.get('[data-testid="auto-close-registration"] input').setValue(false); await flushPromises()
     expect(api.save).toHaveBeenCalledWith({ auto_close_registration: false })
     expect(wrapper.get('[data-testid="auto-close-registration"]').text()).toContain('都不会自动关闭注册')
+  })
+  it('keeps remote indexing off by default and saves it without the visitor visibility', async () => {
+    api.get.mockResolvedValue({ ...base, ugc_visibility_for_visitor: 'local' })
+    api.save.mockResolvedValue({ ...base, ugc_visibility_for_visitor: 'local', index_remote_content: true })
+    const wrapper = mount(ModerationSettingsAdminPage, opts); await flushPromises()
+    const sw = wrapper.get('[data-testid="index-remote-content"]')
+    expect(sw.text()).toContain('允许搜索引擎收录远端内容')
+    expect(sw.text()).toContain('不改变未登录访客能看到的页面或接口')
+    expect((sw.get('input').element as HTMLInputElement).checked).toBe(false)
+    await sw.get('input').setValue(true); await flushPromises()
+    expect(api.save).toHaveBeenCalledWith({ index_remote_content: true })
+    expect(api.save.mock.calls[0][0]).not.toHaveProperty('ugc_visibility_for_visitor')
   })
   it('does not embed a second server-rules editor', async () => {
     api.get.mockResolvedValue({ ...base })

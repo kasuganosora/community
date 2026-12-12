@@ -107,6 +107,12 @@ onMounted(load)
             </select>
           </template>
         </AdminField>
+        <div data-testid="index-remote-content">
+          <AdminCheck variant="switch" :model-value="data.index_remote_content" :label="$t('admin.ModerationSettingsAdminPage.s62')"
+            :hint="$t('admin.ModerationSettingsAdminPage.s63')"
+            :disabled="!!busy" @update:model-value="v => save({ index_remote_content: v }, 'remote-index')"
+/>
+        </div>
       </section>
 
       <details v-for="l in LISTS" :key="l.key" class="admin-card mod-folder" :data-key="l.key">

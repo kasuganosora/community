@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/kasuganosora/community/models"
+	"github.com/kasuganosora/community/systemsettings"
 	"github.com/stretchr/testify/require"
 )
 
@@ -145,6 +146,44 @@ func TestAutoCloseRegistrationToggle(t *testing.T) {
 	require.False(t, ShouldAutoCloseRegistration(true, false, stale, now), "toggle off: never auto-close")
 	require.False(t, ShouldAutoCloseRegistration(false, true, stale, now), "already closed")
 	require.False(t, ShouldAutoCloseRegistration(true, true, []time.Time{now.Add(-6 * 24 * time.Hour)}, now))
+}
+
+func TestIndexRemoteContentIsIndependentAndDefaultsOff(t *testing.T) {
+	var absent Update
+	require.NoError(t, json.Unmarshal([]byte(`{}`), &absent))
+	require.Nil(t, absent.IndexRemoteContent)
+	require.Nil(t, absent.UGCVisibilityForVisitor)
+
+	on := true
+	ch, err := Update{IndexRemoteContent: &on}.Changes()
+	require.NoError(t, err)
+	require.Equal(t, true, ch[KeyIndexRemoteContent])
+	_, touchesVisibility := ch[KeyUGCVisibilityForVisitor]
+	require.False(t, touchesVisibility)
+
+	off := false
+	ch, err = Update{IndexRemoteContent: &off}.Changes()
+	require.NoError(t, err)
+	require.Equal(t, false, ch[KeyIndexRemoteContent])
+
+	local := UGCLocal
+	ch, err = Update{UGCVisibilityForVisitor: &local}.Changes()
+	require.NoError(t, err)
+	require.Equal(t, UGCLocal, ch[KeyUGCVisibilityForVisitor])
+	_, touchesIndex := ch[KeyIndexRemoteContent]
+	require.False(t, touchesIndex)
+
+	systemsettings.Unset(KeyIndexRemoteContent)
+	t.Cleanup(func() {
+		systemsettings.Unset(KeyIndexRemoteContent)
+		Invalidate()
+	})
+	Invalidate()
+	require.False(t, Current().IndexRemoteContent)
+	systemsettings.Set(KeyIndexRemoteContent, true)
+	Invalidate()
+	require.True(t, Current().IndexRemoteContent)
+	require.Equal(t, NormalizeUGC(systemsettings.GetString(KeyUGCVisibilityForVisitor, UGCAll)), Current().UGCVisibilityForVisitor)
 }
 
 func TestAutoCloseRegistrationDefaultsOn(t *testing.T) {
