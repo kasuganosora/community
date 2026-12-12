@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
@@ -68,4 +69,19 @@ func TestRateLimiterHonorsPerIPAndPerUserTiers(t *testing.T) {
 		require.Equal(t, http.StatusTooManyRequests, w.Code)
 		require.Contains(t, w.Body.String(), "user rate limit exceeded")
 	})
+}
+
+func TestRedisRateLimitBucketDefaultsTo60Seconds(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	lim := NewRedisRateLimiter(client, RateLimiterConfig{GlobalRPS: 1.0 / 600, GlobalBurst: 1})
+	require.True(t, lim.Allow("legacy"))
+	require.False(t, lim.Allow("legacy"))
+	require.Greater(t, mr.TTL("legacy"), time.Second)
+	require.LessOrEqual(t, mr.TTL("legacy"), 60*time.Second)
+
+	mr.FastForward(61 * time.Second)
+	require.True(t, lim.Allow("legacy"), "unset RedisBucketTTL must keep the historical 60s expiry")
 }

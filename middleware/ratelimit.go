@@ -31,6 +31,9 @@ type RateLimiterConfig struct {
 	PerIPRPM int
 	// API 特定限流配置
 	APILimits map[string]APILimit
+	// RedisBucketTTL 是 Redis 令牌桶键的存活时间。为零时保持原来的 60 秒。
+	// 补满令牌需要超过 60 秒时必须至少设成那个时间，否则键过期后会被当成满桶。
+	RedisBucketTTL time.Duration
 }
 
 // APILimit API 特定限流配置.
@@ -220,7 +223,13 @@ const rateLimitScript = `
 		
 		redis.call('hset', key, 'tokens', tokens)
 		redis.call('hset', key, 'last_updated', now)
-		redis.call('expire', key, 60)
+		-- ARGV[5] is the bucket TTL in seconds. Callers that omit it keep
+		-- the historical 60s expiry.
+		local ttl = tonumber(ARGV[5])
+		if not ttl or ttl < 1 then
+			ttl = 60
+		end
+		redis.call('expire', key, math.floor(ttl))
 		
 		return allowed and 1 or 0
 	`
@@ -243,6 +252,7 @@ func (r *RedisRateLimiter) AllowN(key string, n int) bool {
 		burst,
 		n,
 		now,
+		r.bucketTTLSeconds(),
 	).Result()
 	if err != nil {
 		log.Error("Redis rate limit error: %v", err)
@@ -258,6 +268,23 @@ func (r *RedisRateLimiter) AllowN(key string, n int) bool {
 	}
 
 	return val == 1
+}
+
+// bucketTTLSeconds is the Redis EXPIRE for this limiter. Zero config keeps
+// the historical 60s, which is long enough for the short windows. A window
+// whose refill takes longer must set RedisBucketTTL or a vanished key is
+// treated as a full bucket.
+func (r *RedisRateLimiter) bucketTTLSeconds() int {
+	if r.config.RedisBucketTTL <= 0 {
+		return 60
+	}
+
+	secs := int(r.config.RedisBucketTTL / time.Second)
+	if secs < 1 {
+		return 1
+	}
+
+	return secs
 }
 
 // allowMulti executes multiple tier checks in a single Redis Pipeline RTT.
@@ -277,7 +304,7 @@ func (r *RedisRateLimiter) allowMulti(ctx context.Context, keys []string) int {
 	cmds := make([]*redis.Cmd, len(keys))
 	for i, key := range keys {
 		rps, burst := rateForKey(r.config, key)
-		cmds[i] = pipe.Eval(rctx, rateLimitScript, []string{key}, rps, burst, 1, now)
+		cmds[i] = pipe.Eval(rctx, rateLimitScript, []string{key}, rps, burst, 1, now, r.bucketTTLSeconds())
 	}
 	if _, err := pipe.Exec(rctx); err != nil {
 		log.Error("Redis rate limit pipeline error: %v", err)

@@ -36,16 +36,42 @@ func emailChangeLimiters() (account, destination, ip middleware.RateLimiter) {
 	defer emailChangeLimitMu.Unlock()
 
 	if emailChangeAccount == nil {
-		emailChangeAccount = newEmailChangeLimiter(1/emailChangeAccountWindow.Seconds(), 1)
-		emailChangeDestination = newEmailChangeLimiter(1/emailChangeDestinationWindow.Seconds(), 1)
-		emailChangeIP = newEmailChangeLimiter(float64(emailChangeIPPerMinute)/60, emailChangeIPBurst)
+		emailChangeAccount = newEmailChangeLimiter(emailChangeAccountConfig())
+		emailChangeDestination = newEmailChangeLimiter(emailChangeDestinationConfig())
+		emailChangeIP = newEmailChangeLimiter(emailChangeIPConfig())
 	}
 
 	return emailChangeAccount, emailChangeDestination, emailChangeIP
 }
 
-func newEmailChangeLimiter(rps float64, burst int) middleware.RateLimiter {
-	cfg := middleware.RateLimiterConfig{GlobalRPS: rps, GlobalBurst: burst}
+// The shared Redis token bucket expires after 60s unless a limiter asks for
+// longer. Account and destination windows are 10 minutes, so their keys must
+// live at least that long; a vanished key is treated as a full bucket.
+func emailChangeAccountConfig() middleware.RateLimiterConfig {
+	return middleware.RateLimiterConfig{
+		GlobalRPS:      1 / emailChangeAccountWindow.Seconds(),
+		GlobalBurst:    1,
+		RedisBucketTTL: emailChangeAccountWindow,
+	}
+}
+
+func emailChangeDestinationConfig() middleware.RateLimiterConfig {
+	return middleware.RateLimiterConfig{
+		GlobalRPS:      1 / emailChangeDestinationWindow.Seconds(),
+		GlobalBurst:    1,
+		RedisBucketTTL: emailChangeDestinationWindow,
+	}
+}
+
+// IP refills a burst of 6 within a minute, which fits the default 60s Redis TTL.
+func emailChangeIPConfig() middleware.RateLimiterConfig {
+	return middleware.RateLimiterConfig{
+		GlobalRPS:   float64(emailChangeIPPerMinute) / 60,
+		GlobalBurst: emailChangeIPBurst,
+	}
+}
+
+func newEmailChangeLimiter(cfg middleware.RateLimiterConfig) middleware.RateLimiter {
 	if rc := middleware.GetRedisClient(); rc != nil {
 		return middleware.NewRedisRateLimiter(rc, cfg)
 	}
@@ -58,15 +84,9 @@ func resetEmailChangeLimitersForTest() {
 	emailChangeLimitMu.Lock()
 	defer emailChangeLimitMu.Unlock()
 
-	emailChangeAccount = middleware.NewMemoryRateLimiter(middleware.RateLimiterConfig{
-		GlobalRPS: 1 / emailChangeAccountWindow.Seconds(), GlobalBurst: 1,
-	})
-	emailChangeDestination = middleware.NewMemoryRateLimiter(middleware.RateLimiterConfig{
-		GlobalRPS: 1 / emailChangeDestinationWindow.Seconds(), GlobalBurst: 1,
-	})
-	emailChangeIP = middleware.NewMemoryRateLimiter(middleware.RateLimiterConfig{
-		GlobalRPS: float64(emailChangeIPPerMinute) / 60, GlobalBurst: emailChangeIPBurst,
-	})
+	emailChangeAccount = middleware.NewMemoryRateLimiter(emailChangeAccountConfig())
+	emailChangeDestination = middleware.NewMemoryRateLimiter(emailChangeDestinationConfig())
+	emailChangeIP = middleware.NewMemoryRateLimiter(emailChangeIPConfig())
 }
 
 // allowEmailChange reports whether this account, destination and client may
