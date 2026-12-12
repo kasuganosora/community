@@ -344,6 +344,13 @@ export const userApi = {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     })
   },
+
+  /** Mails the new address. The current address stays until that link is opened. */
+  async requestEmailChange(password: string, email: string, confirmation: string, otp = ''): Promise<void> {
+    const body: Record<string, string> = { password, email, email_confirmation: confirmation }
+    if (otp) body.otp_attempt = otp
+    await client.post('/api/v1/accounts/me/email', body, credentialRequestOptions)
+  },
 }
 
 export interface UpdateCredentialsParams {

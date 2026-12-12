@@ -81,6 +81,7 @@ func TestEmbeddedResourcesPresent(t *testing.T) {
 		"mails/welcome_mail_en.html",
 		"mails/verify_email_en.html",
 		"mails/recover_password_verify_email_en.html",
+		"mails/change_email_en.html",
 		"oauth_authorize.html",
 	}
 

@@ -3032,6 +3032,20 @@
       "s8": "修改失敗",
       "s9": "當前密碼不正確"
     },
+    "EmailChange": {
+      "title": "修改郵箱",
+      "password": "目前密碼",
+      "email": "新郵箱",
+      "confirm": "確認新郵箱",
+      "hint": "確認郵件會發到新郵箱。完成確認前，目前郵箱保持不變。",
+      "required": "請填寫新郵箱，並再輸入一次",
+      "invalid": "郵箱格式不對",
+      "mismatch": "兩次輸入的郵箱不一致",
+      "submit": "修改郵箱",
+      "submitting": "提交中…",
+      "sent": "確認郵件已傳送。完成確認前，目前郵箱不會改變。",
+      "failed": "修改失敗"
+    },
     "ProfileSettingsForm": {
       "s1": "上傳中…",
       "s2": "更換頭像",
@@ -3766,6 +3780,8 @@
     "emailBlocked": "不允許使用該郵箱服務商",
     "usernameInvalid": "使用者名稱只能包含字母、數字和下劃線（最多 20 個字元）",
     "emailInvalid": "郵箱地址無效",
+      "emailUnchanged": "新郵箱與目前郵箱相同",
+      "emailsMismatch": "兩次輸入的郵箱不一致",
     "passwordTooShort": "密碼太短（至少 8 個字元）",
     "usernameTaken": "該使用者名稱已被使用",
     "usernameReserved": "該使用者名稱為保留名稱",

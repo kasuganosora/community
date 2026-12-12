@@ -121,11 +121,12 @@ func TestIsValidTemplateName_Rejected(t *testing.T) {
 
 func TestAllowedTemplatePrefixes_ContainsExpectedSet(t *testing.T) {
 	// Guard against accidental removal of an allowed template.
+	assert.Contains(t, allowedTemplatePrefixes, "change_email")
 	assert.Contains(t, allowedTemplatePrefixes, "email_confirmation")
 	assert.Contains(t, allowedTemplatePrefixes, "recover_password_verify_email")
 	assert.Contains(t, allowedTemplatePrefixes, "verify_email")
 	assert.Contains(t, allowedTemplatePrefixes, "welcome_mail")
-	assert.Len(t, allowedTemplatePrefixes, 4)
+	assert.Len(t, allowedTemplatePrefixes, 5)
 }
 
 // -----------------------------------------------------------------------------
@@ -416,6 +417,7 @@ func TestAllEmbeddedTemplatesPassWhitelist(t *testing.T) {
 		"verify_email_en",
 		"welcome_mail_en",
 		"recover_password_verify_email_en",
+		"change_email_en",
 	}
 	for _, name := range embedded {
 		t.Run(name, func(t *testing.T) {

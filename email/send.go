@@ -19,6 +19,7 @@ import (
 // allowedTemplatePrefixes defines the allowed base template names.
 // Language-suffixed variants (e.g. "verify_email_en") are also accepted.
 var allowedTemplatePrefixes = []string{
+	"change_email",
 	"email_confirmation",
 	"recover_password_verify_email",
 	"verify_email",

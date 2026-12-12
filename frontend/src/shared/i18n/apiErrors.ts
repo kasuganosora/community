@@ -258,6 +258,8 @@ const API_ERRORS: Record<string, string> = {
   "err_blocked": 'emailBlocked',
   "validation failed: email e-mail provider is not allowed": 'emailBlocked',
   "email is invalid": 'emailInvalid',
+  "email is unchanged": 'emailUnchanged',
+  "emails do not match": 'emailsMismatch',
   "email not verified": 'emailNotVerified',
   "failed to send confirmation email": 'emailSendFailed',
   "send verify email failed": 'emailSendFailed',

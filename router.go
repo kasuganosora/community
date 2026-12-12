@@ -186,6 +186,7 @@ func SetRouter(app gin.IRouter) {
 	// ===== 账户注册与登录（自定义扩展，公开接口）=====
 	v1ApiGroup.POST("/accounts/register", account.Register)
 	v1ApiGroup.GET("/accounts/verify_email", account.VerifyEmail)
+	v1ApiGroup.GET("/accounts/email/confirm", account.ConfirmEmailChange)
 	v1ApiGroup.POST("/accounts/login", middleware.APIRateLimitMiddleware(middleware.GetRedisClient(), "/api/v1/accounts/login", 30), account.Login)
 	v1ApiGroup.POST("/accounts/login/two_factor", middleware.APIRateLimitMiddleware(middleware.GetRedisClient(), "/api/v1/accounts/login/two_factor", 30), account.LoginTwoFactor)
 	v1ApiGroup.POST("/accounts/session/refresh", middleware.APIRateLimitMiddleware(middleware.GetRedisClient(), "/api/v1/accounts/session/refresh", 60), account.RefreshPersistentSession)
@@ -336,6 +337,7 @@ func SetRouter(app gin.IRouter) {
 	authGroupV1.POST("/accounts/logout", account.Logout)
 	authInternalGroupV1.PUT("/accounts/me", account.UpdateAccount)
 	authInternalGroupV1.PUT("/accounts/me/password", account.ChangePassword)
+	authInternalGroupV1.POST("/accounts/me/email", account.RequestEmailChange)
 
 	// 通知（读取）
 	authGroupV1.Group("", middleware.CheckScopeMiddleware(middleware.Scope{Type: models.AppScopeTypeRead, Value: models.AppScopeReadNotifications})).
@@ -647,6 +649,7 @@ func SetRouter(app gin.IRouter) {
 	// ===== 向后兼容：v2 接口（deprecated）=====
 	v2ApiGroup.POST("/accounts/register", account.Register)
 	v2ApiGroup.GET("/accounts/verify_email", account.VerifyEmail)
+	v2ApiGroup.GET("/accounts/email/confirm", account.ConfirmEmailChange)
 	v2ApiGroup.POST("/accounts/login", middleware.APIRateLimitMiddleware(middleware.GetRedisClient(), "/api/v2/accounts/login", 30), account.Login)
 	v2ApiGroup.POST("/accounts/login/two_factor", middleware.APIRateLimitMiddleware(middleware.GetRedisClient(), "/api/v2/accounts/login/two_factor", 30), account.LoginTwoFactor)
 	v2ApiGroup.POST("/accounts/session/refresh", middleware.APIRateLimitMiddleware(middleware.GetRedisClient(), "/api/v2/accounts/session/refresh", 60), account.RefreshPersistentSession)
@@ -692,6 +695,7 @@ func SetRouter(app gin.IRouter) {
 	authGroup.POST("/accounts/logout", account.Logout)
 	authInternalGroup.PUT("/accounts/me", account.UpdateAccount)
 	authInternalGroup.PUT("/accounts/me/password", account.ChangePassword)
+	authInternalGroup.POST("/accounts/me/email", account.RequestEmailChange)
 
 	// 通知（读取）
 	authGroup.Group("", middleware.CheckScopeMiddleware(middleware.Scope{Type: models.AppScopeTypeRead, Value: models.AppScopeReadNotifications})).
