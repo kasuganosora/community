@@ -10,6 +10,7 @@ import (
 // Update holds the fields an admin changes; nil fields are left alone.
 type Update struct {
 	UGCVisibilityForVisitor      *string   `json:"ugc_visibility_for_visitor"`
+	IndexRemoteContent           *bool     `json:"index_remote_content"`
 	PreservedUsernames           *[]string `json:"preserved_usernames"`
 	SensitiveWords               *[]string `json:"sensitive_words"`
 	ProhibitedWords              *[]string `json:"prohibited_words"`
@@ -58,6 +59,9 @@ func (u Update) Changes() (map[string]any, error) {
 			return nil, fmt.Errorf("invalid ugc_visibility_for_visitor")
 		}
 		out[KeyUGCVisibilityForVisitor] = v
+	}
+	if u.IndexRemoteContent != nil {
+		out[KeyIndexRemoteContent] = *u.IndexRemoteContent
 	}
 	if u.AutoCloseRegistration != nil {
 		out[KeyAutoCloseRegistration] = *u.AutoCloseRegistration

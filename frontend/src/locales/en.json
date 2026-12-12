@@ -1334,7 +1334,9 @@
       "s58": "Couldn’t add the rule, please try again.",
       "s59": "Couldn’t save the rule, please try again.",
       "s60": "Delete rule “{0}”?",
-      "s61": "Couldn’t delete the rule, please try again."
+      "s61": "Couldn’t delete the rule, please try again.",
+      "s62": "Allow search engines to index remote content",
+      "s63": "Off by default. This does not change what signed-out visitors can see on the page or from public APIs. When on, non-private remote mirror profiles may be indexed even while visitor visibility stays “this server only”. Followers-only posts, direct messages, sign-in-only content, banned or deleted accounts, suspended domains, an account’s own no-index choice, boosts, and the login, settings, and admin pages stay out of the index."
     },
     "OverviewAdminPage": {
       "s1": "Community overview",

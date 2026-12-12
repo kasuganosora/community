@@ -9,6 +9,7 @@ export interface ModerationSettings {
   moderators_last_active_at?: string
   moderator_inactivity_limit_days: number
   ugc_visibility_for_visitor: UgcVisibility
+  index_remote_content: boolean
   preserved_usernames: string[]
   sensitive_words: string[]
   prohibited_words: string[]
