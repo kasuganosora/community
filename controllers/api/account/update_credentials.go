@@ -68,6 +68,7 @@ func UpdateCredentials(c *gin.Context) {
 
 	// Get current account
 	account := c.MustGet("account").(*models.Account) //nolint:forcetypeassert
+	beforeName, beforeAvatar := account.DisplayName, account.Avatar
 
 	// Update fields if provided
 	updates := make(map[string]any)
@@ -219,6 +220,7 @@ func UpdateCredentials(c *gin.Context) {
 	// 使账户缓存失效
 	_ = cache.InvalidateAccount(c.Request.Context(), account.Id)
 	search.QueueAccountIndex(account.Id)
+	notifyMatrixAccountProfile(c.Request.Context(), account, account.DisplayName != beforeName, account.Avatar != beforeAvatar)
 
 	renderCredentials(c, account)
 }

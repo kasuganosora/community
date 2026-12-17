@@ -69,6 +69,9 @@ func TestWebGroupOfflinePeerDoesNotBlockHealthyPeer(t *testing.T) {
 	hs := createTestHomeServer(t)
 	conn := db.GetDB()
 	require.NoError(t, conn.AutoMigrate(&BridgeFederationDelivery{}))
+	// Earlier tests share this database and may leave profile updates queued
+	// for servers that have already shut down.
+	require.NoError(t, conn.Where("state IN ?", []string{"pending", "processing"}).Delete(&BridgeFederationDelivery{}).Error)
 	roomID := createRoomWithUser(t, hs, "@alice:test.local")
 	event, me := hs.Event.SendRoomEvent(roomID, "@alice:test.local", "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "parallel peers"}, nil)
 	require.Nil(t, me)

@@ -67,7 +67,7 @@ func webGroupPersistState(ctx context.Context, hs *HomeServer, roomID, user, kin
 		}
 		if kind == "m.room.member" {
 			membership, _ := content["membership"].(string)
-			if err := hs.Room.updateRoomMember(tx, roomID, key, MembershipState(membership), event.EventID); err != nil {
+			if err := hs.Room.updateRoomMember(tx, roomID, key, MembershipState(membership), event.EventID, content); err != nil {
 				return err
 			}
 		}

@@ -292,7 +292,7 @@ func (r *RoomService) persistFederationJoinStaged(ctx context.Context, pj *prepa
 			}
 			if e.EventType == EventTypeRoomMember {
 				m, _ := e.Content["membership"].(string)
-				if err := r.updateRoomMember(tx, pj.roomID, *e.StateKey, MembershipState(m), e.EventID); err != nil {
+				if err := r.updateRoomMember(tx, pj.roomID, *e.StateKey, MembershipState(m), e.EventID, e.Content); err != nil {
 					return err
 				}
 			}

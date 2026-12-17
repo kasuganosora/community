@@ -12,8 +12,10 @@ import (
 )
 
 // Keep the authorising member chosen by make_join for restricted rooms. The
-// receiving server must countersign this exact event in send_join.
-func federationJoinContent(raw []byte) (map[string]any, error) {
+// receiving server must countersign this exact event in send_join. Profile
+// fields come from the joining user's own server; a template value is not
+// signed through.
+func federationJoinContent(raw []byte, profile memberProfile) (map[string]any, error) {
 	var content map[string]any
 	if err := json.Unmarshal(raw, &content); err != nil {
 		return nil, err
@@ -22,6 +24,9 @@ func federationJoinContent(raw []byte) (map[string]any, error) {
 		content = map[string]any{}
 	}
 	content["membership"] = "join"
+	delete(content, "displayname")
+	delete(content, "avatar_url")
+	applyMemberProfile(content, profile)
 	if via, ok := content["join_authorised_via_users_server"]; ok {
 		id, ok := via.(string)
 		if !ok {

@@ -493,7 +493,7 @@ func (r *RoomService) attemptFederationJoin(ctx context.Context, s joinSettings,
 		return fail(err, &MatrixError{ErrCode: "M_UNKNOWN", Error: "Remote server returned an invalid join template"})
 	}
 	builder.RoomID, builder.SenderID, builder.Type, builder.StateKey = roomID, userID, "m.room.member", &userID
-	content, err := federationJoinContent(builder.Content)
+	content, err := federationJoinContent(builder.Content, r.HS.memberProfileContent(ctx, userID))
 	if err != nil {
 		return fail(err, nil)
 	}
