@@ -1319,50 +1319,69 @@ func (s *SyncService) getAccountData(userID string, since int64) *SyncAccountDat
 		})
 	}
 
-	if since == 0 {
-		// Initial sync: always include m.push_rules
-		hasPushRules := false
-
-		for _, data := range accountData {
-			if data.DataType == "m.push_rules" {
-				hasPushRules = true
-
-				break
-			}
-		}
-
-		if !hasPushRules {
-			if rules, err := s.HS.Push.GetPushRules(userID); err == nil {
-				rulesContent := map[string]any{
-					"global": rules.Global,
-				}
-				events = append(events, &ClientEvent{
-					Type:    "m.push_rules",
-					Content: rulesContent,
-				})
-			}
-		}
-	} else {
-		// Incremental sync: include m.push_rules only if any push rules changed
-		sinceTime := time.UnixMilli(since)
-
-		var pushRuleCount int64
-		s.syncDB().Model(&PushRule{}).Where("user_id = ? AND updated_at > ?", userID, sinceTime).Count(&pushRuleCount)
-
-		if pushRuleCount > 0 {
-			if rules, err := s.HS.Push.GetPushRules(userID); err == nil {
-				rulesContent := map[string]any{
-					"global": rules.Global,
-				}
-				events = append(events, &ClientEvent{
-					Type:    "m.push_rules",
-					Content: rulesContent,
-				})
-			}
-		}
-	}
+	events = s.appendPushRules(userID, since, events)
 
 	return &SyncAccountData{Events: events}
+}
+
+// appendPushRules adds the current m.push_rules account-data event.
+// Initial sync always includes it. Incremental sync includes it when a rule
+// was inserted, edited, or deleted after since. Backfill runs first so a
+// newly added default is visible on this sync, not only on the next one.
+func (s *SyncService) appendPushRules(userID string, since int64, events []*ClientEvent) []*ClientEvent {
+	if s.HS == nil || s.HS.Push == nil {
+		return events
+	}
+	for _, event := range events {
+		if event != nil && event.Type == "m.push_rules" {
+			return events
+		}
+	}
+	if since > 0 {
+		changed, err := s.HS.Push.EnsureDefaultRules(userID)
+		if err != nil || (!changed && !s.pushRulesChangedSince(userID, since, 0)) {
+			return events
+		}
+	}
+	rules, err := s.HS.Push.GetPushRules(userID)
+	if err != nil {
+		return events
+	}
+	return append(events, &ClientEvent{
+		Type:    "m.push_rules",
+		Content: map[string]any{"global": rules.Global},
+	})
+}
+
+// pushRulesChangedSince reports a push-rule edit in (since, until].
+// until <= 0 means no upper bound. Deletions are recorded on
+// matrix_push_rule_revisions because the deleted row is gone.
+func (s *SyncService) pushRulesChangedSince(userID string, since, until int64) bool {
+	if userID == "" || since <= 0 {
+		return false
+	}
+	sinceAt := sinceTime(since)
+	var untilAt time.Time
+	if until > 0 {
+		untilAt = sinceTime(until)
+	}
+	var count int64
+	query := s.syncDB().Model(&PushRule{}).Where("user_id = ? AND updated_at > ?", userID, sinceAt)
+	if until > 0 {
+		query = query.Where("updated_at <= ?", untilAt)
+	}
+	if err := query.Count(&count).Error; err == nil && count > 0 {
+		return true
+	}
+	count = 0
+	revision := s.syncDB().Model(&PushRuleRevision{}).Where("user_id = ? AND updated_at > ?", userID, sinceAt)
+	if until > 0 {
+		revision = revision.Where("updated_at <= ?", untilAt)
+	}
+	if err := revision.Count(&count).Error; err != nil || count == 0 {
+		return false
+	}
+	return true
 }
 
 // getRoomAccountData 获取房间账户数据.
