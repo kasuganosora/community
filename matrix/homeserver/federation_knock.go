@@ -290,9 +290,15 @@ func (r *RoomService) persistKnockPreview(ctx context.Context, server string, p 
 			return err
 		}
 		if missing {
-			return tx.Create(&MatrixRoomMember{RoomID: room.RoomID, UserID: string(p.SenderID()), Membership: MembershipKnock, EventID: p.EventID()}).Error
+			created := &MatrixRoomMember{RoomID: room.RoomID, UserID: string(p.SenderID()), Membership: MembershipKnock, EventID: p.EventID()}
+			assignMemberProfile(created, event.Content)
+			return tx.Create(created).Error
 		}
-		return tx.Model(&member).Updates(map[string]any{"membership": MembershipKnock, "event_id": p.EventID(), "forgotten": false}).Error
+		updates := map[string]any{"membership": MembershipKnock, "event_id": p.EventID(), "forgotten": false}
+		for key, value := range memberProfileColumnUpdates(event.Content) {
+			updates[key] = value
+		}
+		return tx.Model(&member).Updates(updates).Error
 	})
 }
 

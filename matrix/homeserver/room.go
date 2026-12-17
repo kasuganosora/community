@@ -712,9 +712,15 @@ func (r *RoomService) JoinRoomContext(ctx context.Context, userID, roomIDOrAlias
 			return e
 		}
 		if member.ID == 0 {
-			e = tx.Create(&MatrixRoomMember{RoomID: roomID, UserID: userID, Membership: MembershipJoin, EventID: event.EventID}).Error
+			created := &MatrixRoomMember{RoomID: roomID, UserID: userID, Membership: MembershipJoin, EventID: event.EventID}
+			assignMemberProfile(created, event.Content)
+			e = tx.Create(created).Error
 		} else {
-			e = tx.Model(&member).Updates(map[string]any{"membership": MembershipJoin, "event_id": event.EventID, "forgotten": false}).Error
+			updates := map[string]any{"membership": MembershipJoin, "event_id": event.EventID, "forgotten": false}
+			for key, value := range memberProfileColumnUpdates(event.Content) {
+				updates[key] = value
+			}
+			e = tx.Model(&member).Updates(updates).Error
 		}
 		if e != nil {
 			return e
@@ -1150,6 +1156,7 @@ func (r *RoomService) getRoomStateContext(ctx context.Context, roomID string, ke
 
 		events = append(events, ce)
 	}
+	applyPublishedMemberProfiles(ctx, r.HS, events)
 
 	return events, nil
 }

@@ -150,6 +150,35 @@ func (c *FederationClient) QueryDirectoryContext(ctx context.Context, destServer
 	return &result, nil
 }
 
+// QueryProfile fetches a remote user's profile.
+// GET /_matrix/federation/v1/query/profile?user_id=... (&field=displayname|avatar_url).
+func (c *FederationClient) QueryProfile(ctx context.Context, destServer, userID, field string) (map[string]any, error) {
+	if c == nil || destServer == "" || userID == "" {
+		return nil, errors.New("invalid profile query")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	query := url.Values{}
+	query.Set("user_id", userID)
+	if field == "displayname" || field == "avatar_url" {
+		query.Set("field", field)
+	}
+	queryURL := c.federationBaseURL(destServer) + "/_matrix/federation/v1/query/profile?" + query.Encode()
+	resp, body, err := c.doFederationRequestContext(ctx, http.MethodGet, queryURL, destServer, nil, 1<<20) //nolint:bodyclose // closed in doFederationRequest
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, &federationHTTPError{Status: resp.StatusCode, Message: string(body)}
+	}
+	var result map[string]any
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("failed to parse profile response: %w", err)
+	}
+	return result, nil
+}
+
 // signRequest 签名请求（Matrix federation 格式）
 // Matrix spec: sign {method, uri, origin, destination, content?} as canonical JSON.
 func (c *FederationClient) signRequest(req *httpclient.Request, destServer string) {

@@ -1,6 +1,7 @@
 package homeserver
 
 import (
+	"context"
 	"fmt"
 	"sort"
 )
@@ -342,22 +343,44 @@ func (s *SyncService) slidingHeroes(roomID, userID string) []slidingHero {
 		}
 		return rows[i].ID < rows[j].ID
 	})
-	heroes := make([]slidingHero, 0, 5)
+	picked := make([]MatrixRoomMember, 0, 5)
 	for _, row := range rows {
 		if row.UserID == "" || row.UserID == userID {
 			continue
 		}
-		hero := slidingHero{UserID: row.UserID}
-		if row.DisplayName != nil {
-			hero.DisplayName = *row.DisplayName
-		}
-		if row.AvatarURL != nil {
-			hero.AvatarURL = *row.AvatarURL
-		}
-		heroes = append(heroes, hero)
-		if len(heroes) == 5 {
+		picked = append(picked, row)
+		if len(picked) == 5 {
 			break
 		}
+	}
+	ctx := context.Background()
+	if statement := s.syncDB().Statement; statement != nil && statement.Context != nil {
+		ctx = statement.Context
+	}
+	refs := make([]*MatrixRoomMember, len(picked))
+	need := make([]string, 0, len(picked))
+	for i := range picked {
+		refs[i] = &picked[i]
+	}
+	state := loadMemberStateContent(ctx, roomID, refs)
+	for _, row := range picked {
+		name, avatar := displayedMemberFields(row.DisplayName, row.AvatarURL, state[row.UserID], nil)
+		if name == "" || avatar == "" {
+			need = append(need, row.UserID)
+		}
+	}
+	var published map[string]memberProfile
+	if s.HS != nil && len(need) > 0 {
+		published = s.HS.publishedProfilesFor(ctx, need)
+	}
+	heroes := make([]slidingHero, 0, len(picked))
+	for _, row := range picked {
+		var extra *memberProfile
+		if profile, ok := published[row.UserID]; ok {
+			extra = &profile
+		}
+		name, avatar := displayedMemberFields(row.DisplayName, row.AvatarURL, state[row.UserID], extra)
+		heroes = append(heroes, slidingHero{UserID: row.UserID, DisplayName: name, AvatarURL: avatar})
 	}
 	return heroes
 }
