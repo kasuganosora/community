@@ -172,7 +172,7 @@ func (hs *HomeServer) inviteWebGroupUser(ctx context.Context, roomID, sender, ta
 			if err = hs.Room.updateRoomState(tx, roomID, event); err != nil {
 				return err
 			}
-			if err = hs.Room.updateRoomMember(tx, roomID, target, MembershipInvite, event.EventID); err != nil {
+			if err = hs.Room.updateRoomMember(tx, roomID, target, MembershipInvite, event.EventID, event.Content); err != nil {
 				return err
 			}
 			if err = hs.queueNativeFederation(tx, event); err != nil {

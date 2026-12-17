@@ -1191,7 +1191,7 @@ func (e *EventService) handleMemberEvent(tx *gorm.DB, event *MatrixEvent) {
 		return
 	}
 
-	e.HS.Room.updateRoomMember(tx, event.RoomID, userID, MembershipState(membership), event.EventID)
+	e.HS.Room.updateRoomMember(tx, event.RoomID, userID, MembershipState(membership), event.EventID, event.Content)
 }
 
 // handleRedactionEvent 处理删除事件.

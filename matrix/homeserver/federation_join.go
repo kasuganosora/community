@@ -284,8 +284,11 @@ func handleFederationInvite(c *gin.Context) {
 		if err := persistVerifiedPDU(tx, hs, p, false); err != nil {
 			return err
 		}
-		hs.Room.updateRoomMember(tx, p.RoomID().String(), *p.StateKey(), MembershipInvite, p.EventID())
-		return nil
+		var content map[string]any
+		if err := json.Unmarshal(p.Content(), &content); err != nil {
+			return err
+		}
+		return hs.Room.updateRoomMember(tx, p.RoomID().String(), *p.StateKey(), MembershipInvite, p.EventID(), content)
 	})
 	if err != nil {
 		federationFailure(c, 500, err)

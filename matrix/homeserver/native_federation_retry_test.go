@@ -84,6 +84,9 @@ func TestNativeOutboxOfflineBacklogCannotHideHealthyPeer(t *testing.T) {
 	hs := createTestHomeServer(t)
 	conn := db.GetDB()
 	require.NoError(t, conn.AutoMigrate(&BridgeFederationDelivery{}))
+	// Earlier tests share this database. Profile-bearing membership events are
+	// queued for servers that have already shut down; this case owns the outbox.
+	require.NoError(t, conn.Where("state IN ?", []string{"pending", "processing"}).Delete(&BridgeFederationDelivery{}).Error)
 	room := createRoomWithUser(t, hs, "@alice:test.local")
 	slowStarted, healthyReached := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -152,6 +155,7 @@ func TestNativeOutboxRotatesBeyondSixteenBackloggedPeers(t *testing.T) {
 	hs := createTestHomeServer(t)
 	conn := db.GetDB()
 	require.NoError(t, conn.AutoMigrate(&BridgeFederationDelivery{}))
+	require.NoError(t, conn.Where("state IN ?", []string{"pending", "processing"}).Delete(&BridgeFederationDelivery{}).Error)
 	roomID := createRoomWithUser(t, hs, "@alice:test.local")
 	var room MatrixRoom
 	require.NoError(t, conn.First(&room, "room_id = ?", roomID).Error)

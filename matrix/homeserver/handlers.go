@@ -15,7 +15,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"github.com/kasuganosora/community/db"
 	"github.com/kasuganosora/community/log"
 	"github.com/kasuganosora/community/models"
@@ -1886,53 +1885,80 @@ func handleSetAvatarURL(c *gin.Context) {
 
 // propagateProfileChange updates m.room.member events in all joined rooms when a user's profile changes.
 func propagateProfileChange(hs *HomeServer, userID, field, value string) {
+	propagateProfileFields(hs, userID, map[string]string{field: value})
+}
+
+// propagateProfileFields sends one updated membership event per joined room.
+// SendRoomEvent signs the event, stores current state, keeps the denormalized
+// member row in step, and queues it for homeservers that share the room.
+func propagateProfileFields(hs *HomeServer, userID string, fields map[string]string) {
+	if hs == nil || hs.Event == nil || hs.Room == nil || len(fields) == 0 {
+		return
+	}
 	joinedRooms, err := hs.Room.GetJoinedRooms(userID)
 	if err != nil {
 		return
 	}
 
 	for _, roomID := range joinedRooms {
-		// Get existing member state content
 		var existing MatrixRoomState
 		err := db.GetDB().Where("room_id = ? AND event_type = ? AND state_key = ?",
 			roomID, string(EventTypeRoomMember), userID).First(&existing).Error
 		if err != nil {
 			continue
 		}
-		// Build updated content from existing
 		content := make(map[string]any)
-
 		if existing.Content != nil {
 			maps.Copy(content, existing.Content)
 		}
-
-		content[field] = value
-		if field == "avatar_url" {
-			content[bridgeAvatarManualKey] = true
+		for field, value := range fields {
+			content[field] = value
+			if field == "avatar_url" {
+				content[bridgeAvatarManualKey] = true
+			}
 		}
-		// Ensure membership stays join
 		if _, ok := content["membership"]; !ok {
 			content["membership"] = "join" //nolint:goconst
 		}
-		// Create new member event
-		event := &MatrixEvent{
-			EventID:        "$" + uuid.New().String(),
-			RoomID:         roomID,
-			EventType:      EventTypeRoomMember,
-			Sender:         userID,
-			StateKey:       &userID,
-			Content:        content,
-			Depth:          hs.Room.getNextDepth(db.GetDB(), roomID),
-			OriginServerTS: time.Now().UnixMilli(),
-			SenderDomain:   hs.Config.ServerName,
+		stateKey := userID
+		if _, matrixErr := hs.Event.SendRoomEvent(roomID, userID, string(EventTypeRoomMember), nil, content, &stateKey); matrixErr != nil {
+			log.Warn("matrix profile propagation failed: %s", matrixErr.ErrCode)
 		}
-		err = db.GetDB().Create(event).Error
-		if err != nil {
-			continue
-		}
-
-		hs.Room.updateRoomState(db.GetDB(), roomID, event)
 	}
+}
+
+// PropagateLocalAccountProfile mirrors a community profile edit into joined
+// Matrix rooms. A disabled or uninitialized homeserver is ignored, and a
+// failure here must not fail the web request that already saved the profile.
+func PropagateLocalAccountProfile(ctx context.Context, account *models.Account, displayNameChanged, avatarChanged bool) {
+	defer func() { _ = recover() }()
+	if account == nil || account.Username == "" || (!displayNameChanged && !avatarChanged) {
+		return
+	}
+	if account.Domain != nil && *account.Domain != "" {
+		return
+	}
+	hs := GlobalHS
+	if hs == nil || hs.Config == nil || !hs.Config.Enabled || hs.Event == nil || hs.Room == nil {
+		return
+	}
+	userID := FormatMatrixUserID(account.Username, hs.Config.ServerName)
+	fields := map[string]string{}
+	if displayNameChanged {
+		name := account.DisplayName
+		if name == "" {
+			name = account.Username
+		}
+		fields["displayname"] = name
+	}
+	if avatarChanged {
+		avatar := hs.bridgeCompatibleProfileAvatar(ctx, userID, *account)
+		if !validBridgeMXC(avatar) {
+			avatar = ""
+		}
+		fields["avatar_url"] = avatar
+	}
+	propagateProfileFields(hs, userID, fields)
 }
 
 // ===== 已加入房间 =====

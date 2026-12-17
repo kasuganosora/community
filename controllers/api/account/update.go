@@ -129,6 +129,7 @@ func UpdateAccount(c *gin.Context) {
 	}
 
 	updateFields := make([]string, 0)
+	beforeName, beforeAvatar := account.DisplayName, account.Avatar
 
 	// 如果有头像，就更新头像
 	if req.Avatar != nil {
@@ -267,6 +268,7 @@ func UpdateAccount(c *gin.Context) {
 
 	_ = cache.InvalidateAccount(c.Request.Context(), account.Id)
 	search.QueueAccountIndex(account.Id)
+	notifyMatrixAccountProfile(c.Request.Context(), account, account.DisplayName != beforeName, account.Avatar != beforeAvatar)
 	acc := serializer.ToAccount(account)
 
 	c.JSON(200, gin.H{"account": acc}) //nolint:goconst

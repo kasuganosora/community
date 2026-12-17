@@ -237,17 +237,12 @@ func handleQueryDirectory(c *gin.Context) {
 
 // ===== 用户档案查询 =====
 
-type QueryProfileResponse struct {
-	DisplayName string `json:"displayname"`
-	AvatarURL   string `json:"avatar_url"`
-}
-
 func handleQueryProfile(c *gin.Context) {
 	userID := c.Query("user_id")
 	hs := GetHomeServer()
 
 	// 解析用户 ID
-	localpart, domain, ok := ParseMatrixUserID(userID)
+	_, _, ok := ParseMatrixUserID(userID)
 	if !ok {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"errcode": "M_INVALID_PARAM", //nolint:goconst
@@ -256,35 +251,32 @@ func handleQueryProfile(c *gin.Context) {
 
 		return
 	}
+	field := c.Query("field")
+	if field != "" && field != "displayname" && field != "avatar_url" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"errcode": "M_INVALID_PARAM",
+			"error":   "Invalid field",
+		})
+		return
+	}
 
-	// 检查是否是本地用户
-	if domain != hs.Config.ServerName {
+	profile, found := hs.lookupPublishedProfile(c.Request.Context(), userID)
+	if !found {
 		c.JSON(http.StatusNotFound, gin.H{
 			"errcode": "M_NOT_FOUND",
 			"error":   "User not found", //nolint:goconst
 		})
-
 		return
 	}
 
-	// 获取用户档案
-	accountID, err := hs.Auth.GetLocalAccountID(userID)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
-			"errcode": "M_NOT_FOUND",
-			"error":   "User not found",
-		})
-
-		return
+	body := gin.H{}
+	if field == "" || field == "displayname" {
+		body["displayname"] = profile.displayName
 	}
-
-	_ = accountID
-	_ = localpart
-
-	c.JSON(http.StatusOK, QueryProfileResponse{
-		DisplayName: localpart,
-		AvatarURL:   "",
-	})
+	if field == "" || field == "avatar_url" {
+		body["avatar_url"] = profile.avatarURL
+	}
+	c.JSON(http.StatusOK, body)
 }
 
 // ===== 加入房间 =====

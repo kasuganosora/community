@@ -111,6 +111,15 @@ func (r *RoomService) CreateRoom(creatorID string, req *CreateRoomRequest) (*Cre
 		}
 	}
 
+	creatorProfile := memberProfile{}
+	inviteProfiles := map[string]memberProfile{}
+	if r.HS != nil {
+		creatorProfile = r.HS.memberProfileContent(context.Background(), creatorID)
+		for _, inviteeID := range req.Invite {
+			inviteProfiles[inviteeID] = r.HS.memberProfileContent(context.Background(), inviteeID)
+		}
+	}
+
 	// 开始事务
 	tx := db.GetDB().Set("matrix:signer", r.HS).Begin()
 
@@ -233,15 +242,15 @@ func (r *RoomService) CreateRoom(creatorID string, req *CreateRoomRequest) (*Cre
 	// events require an already joined sender under Matrix event auth.
 	tsCounter++
 
+	creatorMembership := map[string]any{"membership": "join"} //nolint:goconst
+	applyMemberProfile(creatorMembership, creatorProfile)
 	memberEvent := &MatrixEvent{
-		EventID:   "$" + uuid.New().String(),
-		RoomID:    roomID,
-		EventType: EventTypeRoomMember,
-		Sender:    creatorID,
-		StateKey:  new(creatorID),
-		Content: map[string]any{
-			"membership": "join", //nolint:goconst
-		},
+		EventID:        "$" + uuid.New().String(),
+		RoomID:         roomID,
+		EventType:      EventTypeRoomMember,
+		Sender:         creatorID,
+		StateKey:       new(creatorID),
+		Content:        creatorMembership,
 		Depth:          r.getNextDepth(tx, roomID),
 		AuthEvents:     append([]string{}, authEvents...),
 		OriginServerTS: baseTS + tsCounter,
@@ -256,7 +265,7 @@ func (r *RoomService) CreateRoom(creatorID string, req *CreateRoomRequest) (*Cre
 
 	authEvents = append(authEvents, memberEvent.EventID)
 	r.updateRoomState(tx, roomID, memberEvent)
-	r.updateRoomMember(tx, roomID, creatorID, MembershipJoin, memberEvent.EventID)
+	r.updateRoomMember(tx, roomID, creatorID, MembershipJoin, memberEvent.EventID, memberEvent.Content)
 
 	// 2. 创建 m.room.power_levels 事件
 	plContent := r.getDefaultPowerLevels()
@@ -489,7 +498,7 @@ func (r *RoomService) CreateRoom(creatorID string, req *CreateRoomRequest) (*Cre
 
 	// 8. 处理邀请
 	for _, inviteeID := range req.Invite {
-		err := r.inviteUser(tx, roomID, creatorID, inviteeID)
+		err := r.inviteUser(tx, roomID, creatorID, inviteeID, inviteProfiles[inviteeID])
 		if err != nil {
 			continue // 忽略邀请错误
 		}
@@ -646,7 +655,11 @@ func (r *RoomService) JoinRoomContext(ctx context.Context, userID, roomIDOrAlias
 	if createErr != nil && !errors.Is(createErr, gorm.ErrRecordNotFound) {
 		return "", ErrInternal
 	}
-	event := &MatrixEvent{RoomID: roomID, EventType: EventTypeRoomMember, Sender: userID, StateKey: &userID, Content: map[string]any{"membership": "join"}, SenderDomain: r.HS.Config.ServerName}
+	joinContent := map[string]any{"membership": "join"}
+	if r.HS != nil {
+		applyMemberProfile(joinContent, r.HS.memberProfileContent(ctx, userID))
+	}
+	event := &MatrixEvent{RoomID: roomID, EventType: EventTypeRoomMember, Sender: userID, StateKey: &userID, Content: joinContent, SenderDomain: r.HS.Config.ServerName}
 	for k, v := range req.AdditionalContent {
 		if k != "membership" && k != "join_authorised_via_users_server" {
 			event.Content[k] = v
@@ -716,6 +729,9 @@ func (r *RoomService) JoinRoomContext(ctx context.Context, userID, roomIDOrAlias
 			return "", joinDenied
 		}
 		return "", ErrInternal
+	}
+	if event.EventID != "" {
+		_ = syncMemberProfileColumns(db.GetDB().WithContext(ctx), roomID, userID, event.Content)
 	}
 	go r.HS.NotifyRoomEvent(roomID)
 	if event.EventID != "" && r.HS.Event != nil && (isBridgeDepartureRoom(roomID) || room.ConversationID != nil) {
@@ -902,7 +918,13 @@ func (r *RoomService) InviteUser(roomID, inviterID string, req *InviteUserReques
 	}
 
 	// 创建邀请
-	if err := db.GetDB().Set("matrix:signer", r.HS).Transaction(func(tx *gorm.DB) error { return r.inviteUser(tx, roomID, inviterID, req.UserID) }); err != nil {
+	profile := memberProfile{}
+	if r.HS != nil {
+		profile = r.HS.memberProfileContent(context.Background(), req.UserID)
+	}
+	if err := db.GetDB().Set("matrix:signer", r.HS).Transaction(func(tx *gorm.DB) error {
+		return r.inviteUser(tx, roomID, inviterID, req.UserID, profile)
+	}); err != nil {
 		return ErrInternal
 	}
 
@@ -919,16 +941,16 @@ func (r *RoomService) InviteUser(roomID, inviterID string, req *InviteUserReques
 }
 
 // inviteUser 内部邀请函数.
-func (r *RoomService) inviteUser(tx *gorm.DB, roomID, inviterID, inviteeID string) error {
+func (r *RoomService) inviteUser(tx *gorm.DB, roomID, inviterID, inviteeID string, profile memberProfile) error {
+	content := map[string]any{"membership": "invite"}
+	applyMemberProfile(content, profile)
 	event := &MatrixEvent{
-		EventID:   "$" + uuid.New().String(),
-		RoomID:    roomID,
-		EventType: EventTypeRoomMember,
-		Sender:    inviterID,
-		StateKey:  new(inviteeID),
-		Content: map[string]any{
-			"membership": "invite",
-		},
+		EventID:        "$" + uuid.New().String(),
+		RoomID:         roomID,
+		EventType:      EventTypeRoomMember,
+		Sender:         inviterID,
+		StateKey:       new(inviteeID),
+		Content:        content,
 		Depth:          r.getNextDepth(tx, roomID),
 		OriginServerTS: time.Now().UnixMilli(),
 		SenderDomain:   r.HS.Config.ServerName,
@@ -949,7 +971,7 @@ func (r *RoomService) inviteUser(tx *gorm.DB, roomID, inviterID, inviteeID strin
 
 	r.updateRoomState(tx, roomID, event)
 
-	r.updateRoomMember(tx, roomID, inviteeID, MembershipInvite, event.EventID)
+	r.updateRoomMember(tx, roomID, inviteeID, MembershipInvite, event.EventID, event.Content)
 	go r.HS.NotifyRoomEvent(roomID)
 	if !isBridgeDepartureRoom(roomID) {
 		return r.HS.queueNativeFederation(tx, event)
@@ -1391,7 +1413,7 @@ func (r *RoomService) updateRoomState(tx *gorm.DB, roomID string, event *MatrixE
 }
 
 // updateRoomMember 更新房间成员.
-func (r *RoomService) updateRoomMember(tx *gorm.DB, roomID, userID string, membership MembershipState, eventID string) error {
+func (r *RoomService) updateRoomMember(tx *gorm.DB, roomID, userID string, membership MembershipState, eventID string, content map[string]any) error {
 	var member MatrixRoomMember
 
 	err := tx.Where("room_id = ? AND user_id = ?", roomID, userID).First(&member).Error
@@ -1403,6 +1425,7 @@ func (r *RoomService) updateRoomMember(tx *gorm.DB, roomID, userID string, membe
 			Membership: membership,
 			EventID:    eventID,
 		}
+		assignMemberProfile(&member, content)
 		return tx.Create(&member).Error
 	} else if err != nil {
 		return err
@@ -1412,12 +1435,15 @@ func (r *RoomService) updateRoomMember(tx *gorm.DB, roomID, userID string, membe
 			"membership": membership,
 			"event_id":   eventID, //nolint:goconst
 		}
+		for key, value := range memberProfileColumnUpdates(content) {
+			updates[key] = value
+		}
 		// Clear forgotten flag when user receives an invite or joins (new membership overrides forget)
 		if membership == MembershipInvite || membership == MembershipJoin {
 			updates["forgotten"] = false
 		}
 
-		if member.Membership == membership && member.EventID == eventID && (updates["forgotten"] == nil || !member.Forgotten) {
+		if member.Membership == membership && member.EventID == eventID && (updates["forgotten"] == nil || !member.Forgotten) && len(memberProfileColumnUpdates(content)) == 0 {
 			return nil
 		}
 		return tx.Model(&member).Updates(updates).Error
@@ -1498,13 +1524,20 @@ func (r *RoomService) persistMembershipDeparture(event *MatrixEvent) error {
 		membership := MembershipState(event.Content["membership"].(string))
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			member = MatrixRoomMember{RoomID: event.RoomID, UserID: *event.StateKey, Membership: membership, EventID: event.EventID}
+			assignMemberProfile(&member, event.Content)
 			if err = tx.Create(&member).Error; err != nil {
 				return err
 			}
 		} else if err != nil {
 			return err
-		} else if err = tx.Model(&member).Updates(map[string]any{"membership": membership, "event_id": event.EventID}).Error; err != nil {
-			return err
+		} else {
+			updates := map[string]any{"membership": membership, "event_id": event.EventID}
+			for key, value := range memberProfileColumnUpdates(event.Content) {
+				updates[key] = value
+			}
+			if err = tx.Model(&member).Updates(updates).Error; err != nil {
+				return err
+			}
 		}
 		return r.HS.syncBridgeMembershipDeparture(tx, event)
 	})

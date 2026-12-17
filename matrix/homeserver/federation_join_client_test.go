@@ -15,11 +15,13 @@ import (
 )
 
 func TestFederationJoinPreservesRestrictedAuthoriser(t *testing.T) {
-	content, err := federationJoinContent([]byte(`{"membership":"join","join_authorised_via_users_server":"@approver:remote.example","displayname":"Alice"}`))
+	content, err := federationJoinContent([]byte(`{"membership":"leave","displayname":"Mallory","avatar_url":"https://evil.example/a.png","join_authorised_via_users_server":"@approver:remote.example"}`), memberProfile{displayName: "Alice", avatarURL: "mxc://example.com/alice"})
 	require.NoError(t, err)
+	require.Equal(t, "join", content["membership"])
 	require.Equal(t, "@approver:remote.example", content["join_authorised_via_users_server"])
 	require.Equal(t, "Alice", content["displayname"])
-	_, err = federationJoinContent([]byte(`{"join_authorised_via_users_server":false}`))
+	require.Equal(t, "mxc://example.com/alice", content["avatar_url"])
+	_, err = federationJoinContent([]byte(`{"join_authorised_via_users_server":false}`), memberProfile{})
 	require.Error(t, err)
 }
 
