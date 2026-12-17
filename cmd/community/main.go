@@ -298,12 +298,9 @@ func setupServer() *gin.Engine {
 	// 这防止攻击者通过大体积 multipart 请求耗尽服务器内存（内存 DoS）。
 	app.MaxMultipartMemory = 8 << 20 // 8 MB
 
-	// 统一的 405 Method Not Allowed 处理器。
-	// 当请求路径已注册但使用了不支持的 HTTP 方法时返回 JSON 错误，
-	// 并通过 Allow 头告知客户端该路径支持的方法。
-	app.NoMethod(func(c *gin.Context) {
-		c.JSON(http.StatusMethodNotAllowed, gin.H{"error": "method not allowed"})
-	})
+	// 405 when a registered path is called with the wrong verb.
+	// Matrix paths use M_UNRECOGNIZED so clients can fall back.
+	app.NoMethod(communityNoMethod)
 
 	// The setup wizard exists only before installation.
 	setupGone := func(c *gin.Context) { c.JSON(http.StatusNotFound, gin.H{"error": "Record not found"}) }
@@ -360,6 +357,7 @@ func setupFrontend(app *gin.Engine) {
 		indexHTML, err := os.ReadFile(indexPath) //nolint:gosec // G304: reviewed and safe
 		if err != nil {
 			log.Warn("Failed to read index.html: %v", err)
+			app.NoRoute(matrixOnlyNoRoute)
 
 			return
 		}
@@ -368,6 +366,7 @@ func setupFrontend(app *gin.Engine) {
 		log.Info("Serving frontend from %s", frontendDir)
 	} else {
 		log.Info("Frontend directory not found at %s, skipping static file serving", frontendDir)
+		app.NoRoute(matrixOnlyNoRoute)
 	}
 }
 

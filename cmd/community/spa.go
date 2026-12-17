@@ -143,6 +143,9 @@ func init() {
 // a real 404.
 func spaFallback(frontendDir string, indexHTML []byte) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if respondMatrixUnrecognized(c, http.StatusNotFound) {
+			return
+		}
 		p := c.Request.URL.Path
 		if serveSWKillSwitch(c, p) {
 			return
