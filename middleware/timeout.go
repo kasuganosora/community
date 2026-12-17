@@ -77,6 +77,10 @@ func requestHandlerTimeout(request *http.Request, fallback time.Duration) time.D
 			return MatrixSyncHandlerTimeout
 		}
 	}
+	// Simplified sliding sync long-polls with POST, same budget as /sync.
+	if request.Method == http.MethodPost && request.URL.Path == "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync" {
+		return MatrixSyncHandlerTimeout
+	}
 	return fallback
 }
 

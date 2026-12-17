@@ -95,11 +95,34 @@ func (dls *DeviceListService) RecordDeviceChange(userID, deviceID, changeType st
 	if err := db.GetDB().Create(change).Error; err != nil {
 		return err
 	}
+	dls.notifyDeviceListWatchers(userID)
 
 	// 触发联邦推送
 	go dls.federateDeviceListUpdate(userID, deviceID, streamID, changeType)
 
 	return nil
+}
+
+// notifyDeviceListWatchers wakes long-polling /sync and sliding-sync clients
+// when this user's devices or cross-signing keys change.
+func (dls *DeviceListService) notifyDeviceListWatchers(userID string) {
+	if dls == nil || dls.hs == nil || dls.hs.SyncNotifier == nil || userID == "" {
+		return
+	}
+	dls.hs.NotifyUser(userID)
+	if dls.hs.Room == nil {
+		return
+	}
+	rooms, err := dls.hs.Room.GetJoinedRooms(userID)
+	if err != nil || len(rooms) == 0 {
+		return
+	}
+	if len(rooms) > 32 {
+		rooms = rooms[:32]
+	}
+	for _, roomID := range rooms {
+		dls.hs.NotifyRoomEvent(roomID)
+	}
 }
 
 // getNextStreamID 获取下一个流 ID.
