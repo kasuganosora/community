@@ -49,13 +49,17 @@ type PusherData struct {
 
 // PushRule 推送规则.
 type PushRule struct {
-	ID            uint64    `gorm:"primaryKey;autoIncrement"         json:"-"`
-	UserID        string    `gorm:"index;type:varchar(255);not null" json:"-"`
-	Scope         string    `gorm:"index;type:varchar(16);not null"  json:"-"` // global, device
-	Kind          string    `gorm:"index;type:varchar(32);not null"  json:"-"` // override, content, room, sender, underride
-	RuleID        string    `gorm:"type:varchar(128);not null"       json:"rule_id"`
-	Default       bool      `gorm:"default:false"                    json:"default"`
-	Enabled       bool      `gorm:"default:true"                     json:"enabled"`
+	ID      uint64 `gorm:"primaryKey;autoIncrement"         json:"-"`
+	UserID  string `gorm:"index;type:varchar(255);not null" json:"-"`
+	Scope   string `gorm:"index;type:varchar(16);not null"  json:"-"` // global, device
+	Kind    string `gorm:"index;type:varchar(32);not null"  json:"-"` // override, content, room, sender, underride
+	RuleID  string `gorm:"type:varchar(128);not null"       json:"rule_id"`
+	Default bool   `gorm:"default:false" json:"default"`
+	// Enabled has no database default. GORM treats false as a zero value and,
+	// with default:true, omitted it on insert so the column default stored
+	// true. That enabled .m.rule.master and muted every client. insertPushRule
+	// writes the column explicitly so false survives on SQLite and PostgreSQL.
+	Enabled       bool      `json:"enabled"`
 	Conditions    string    `gorm:"type:text"                        json:"-"` // JSON
 	Actions       string    `gorm:"type:text"                        json:"-"` // JSON
 	Pattern       string    `gorm:"type:varchar(255)"                json:"pattern,omitempty"`
@@ -68,12 +72,14 @@ func (PushRule) TableName() string {
 	return "matrix_push_rules"
 }
 
-// PushCondition 推送条件.
+// PushCondition is one Matrix push condition.
+// Value is a string or bool for event_property_is and event_property_contains.
 type PushCondition struct {
-	Kind    string `json:"kind"`              // event_match, contains_display_name, room_member_count
-	Key     string `json:"key,omitempty"`     // for event_match
-	Pattern string `json:"pattern,omitempty"` // for event_match
-	Is      string `json:"is,omitempty"`      // for room_member_count
+	Kind    string  `json:"kind"`
+	Key     string  `json:"key,omitempty"`
+	Pattern *string `json:"pattern,omitempty"`
+	Is      string  `json:"is,omitempty"`
+	Value   any     `json:"value,omitempty"`
 }
 
 // PushAction 推送动作.
@@ -131,14 +137,16 @@ type PushRuleset struct {
 	Underride []PushRuleResponse `json:"underride"`
 }
 
-// PushRuleResponse 推送规则响应格式.
+// PushRuleResponse is one push rule in the client API.
+// Conditions is a pointer so an empty list is sent as [] for .m.rule.master,
+// while rules that have no conditions omit the field.
 type PushRuleResponse struct {
-	RuleID     string          `json:"rule_id"`
-	Default    bool            `json:"default"`
-	Enabled    bool            `json:"enabled"`
-	Conditions []PushCondition `json:"conditions,omitempty"`
-	Actions    []any           `json:"actions"`
-	Pattern    string          `json:"pattern,omitempty"`
+	RuleID     string           `json:"rule_id"`
+	Default    bool             `json:"default"`
+	Enabled    bool             `json:"enabled"`
+	Conditions *[]PushCondition `json:"conditions,omitempty"`
+	Actions    []any            `json:"actions"`
+	Pattern    string           `json:"pattern,omitempty"`
 }
 
 // PushService 推送服务.
@@ -208,73 +216,22 @@ func (ps *PushService) RemovePusher(userID, pushkey, appID string) error {
 		Delete(&Pusher{}).Error
 }
 
-// GetPushRules 获取推送规则.
+// GetPushRules returns the user's global push rules, backfilling any spec
+// defaults that are missing.
 func (ps *PushService) GetPushRules(userID string) (*PushRulesResponse, error) {
-	var rules []PushRule
-	err := db.GetDB().Where("user_id = ? AND scope = ?", userID, "global").Find(&rules).Error
-	if err != nil {
+	if _, err := ps.EnsureDefaultRules(userID); err != nil {
 		return nil, err
 	}
-
-	// 如果没有规则，创建默认规则
-	if len(rules) == 0 {
-		ps.createDefaultRules(userID)
-		db.GetDB().Where("user_id = ? AND scope = ?", userID, "global").Find(&rules)
+	var rules []PushRule
+	if err := db.GetDB().Where("user_id = ? AND scope = ?", userID, "global").Find(&rules).Error; err != nil {
+		return nil, err
 	}
-
-	response := &PushRulesResponse{
-		Global: PushRuleset{
-			Override:  []PushRuleResponse{},
-			Content:   []PushRuleResponse{},
-			Room:      []PushRuleResponse{},
-			Sender:    []PushRuleResponse{},
-			Underride: []PushRuleResponse{},
-		},
-	}
-
-	for _, rule := range rules {
-		resp := ps.ruleToResponse(&rule)
-
-		switch rule.Kind {
-		case "override":
-			response.Global.Override = append(response.Global.Override, resp)
-		case "content": //nolint:goconst
-			response.Global.Content = append(response.Global.Content, resp)
-		case "room":
-			response.Global.Room = append(response.Global.Room, resp)
-		case "sender": //nolint:goconst
-			response.Global.Sender = append(response.Global.Sender, resp)
-		case "underride":
-			response.Global.Underride = append(response.Global.Underride, resp)
-		}
-	}
-
-	return response, nil
+	return rulesToResponse(rules), nil
 }
 
-// ruleToResponse 转换规则为响应格式.
+// ruleToResponse converts a stored rule to the client representation.
 func (ps *PushService) ruleToResponse(rule *PushRule) PushRuleResponse {
-	resp := PushRuleResponse{
-		RuleID:  rule.RuleID,
-		Default: rule.Default,
-		Enabled: rule.Enabled,
-		Pattern: rule.Pattern,
-	}
-
-	// 解析条件
-	if rule.Conditions != "" {
-		json.Unmarshal([]byte(rule.Conditions), &resp.Conditions) //nolint:errcheck,gosec // G104: best effort
-	}
-
-	// 解析动作
-	if rule.Actions != "" {
-		var actions []any
-
-		json.Unmarshal([]byte(rule.Actions), &actions) //nolint:errcheck,gosec // G104: best effort
-		resp.Actions = actions
-	}
-
-	return resp
+	return formatPushRule(rule)
 }
 
 // SetPushRule 设置推送规则.
@@ -291,7 +248,8 @@ func (ps *PushService) SetPushRule(userID, scope, kind, ruleID string, rule *Pus
 	result := db.GetDB().Where("user_id = ? AND scope = ? AND kind = ? AND rule_id = ?", userID, scope, kind, ruleID).First(&existing)
 
 	if result.Error == nil {
-		// 更新
+		// Preserve the caller's Enabled value. HTTP PUT /pushrules passes the
+		// row's current value so an update does not force the rule on.
 		existing.Enabled = rule.Enabled
 		existing.Conditions = rule.Conditions
 		existing.Actions = rule.Actions
@@ -301,81 +259,29 @@ func (ps *PushService) SetPushRule(userID, scope, kind, ruleID string, rule *Pus
 		return db.GetDB().Save(&existing).Error
 	}
 
-	// 创建
 	rule.CreatedAt = time.Now()
-
-	return db.GetDB().Create(rule).Error
+	rule.UpdatedAt = rule.CreatedAt
+	return insertPushRule(db.GetDB(), rule)
 }
 
-// DeletePushRule 删除推送规则.
+// DeletePushRule removes one push rule and advances the sync clock so the
+// deletion shows up in /sync and sliding sync even when no row remains.
 func (ps *PushService) DeletePushRule(userID, scope, kind, ruleID string) error {
-	return db.GetDB().Where("user_id = ? AND scope = ? AND kind = ? AND rule_id = ?", userID, scope, kind, ruleID).
-		Delete(&PushRule{}).Error
-}
-
-// createDefaultRules 创建默认推送规则.
-func (ps *PushService) createDefaultRules(userID string) {
-	defaultRules := []PushRule{
-		// .m.rule.master - 主规则（禁用所有通知）
-		{
-			UserID:  userID,
-			Scope:   "global",
-			Kind:    "override",
-			RuleID:  ".m.rule.master",
-			Default: true,
-			Enabled: false,
-			Actions: `["dont_notify"]`,
-		},
-		// .m.rule.suppress_notices - 禁止通知消息
-		{
-			UserID:     userID,
-			Scope:      "global",
-			Kind:       "override",
-			RuleID:     ".m.rule.suppress_notices",
-			Default:    true,
-			Enabled:    true,
-			Conditions: `[{"kind":"event_match","key":"content.msgtype","pattern":"m.notice"}]`,
-			Actions:    `["dont_notify"]`,
-		},
-		// .m.rule.invite_for_me - 邀请通知
-		{
-			UserID:     userID,
-			Scope:      "global",
-			Kind:       "underride",
-			RuleID:     ".m.rule.invite_for_me",
-			Default:    true,
-			Enabled:    true,
-			Conditions: `[{"kind":"event_match","key":"type","pattern":"m.room.member"},{"kind":"event_match","key":"content.membership","pattern":"invite"},{"kind":"event_match","key":"state_key","pattern":"` + userID + `"}]`,
-			Actions:    `["notify",{"set_tweak":"sound","value":"default"},{"set_tweak":"highlight","value":false}]`,
-		},
-		// .m.rule.contains_display_name - 提到显示名称
-		{
-			UserID:  userID,
-			Scope:   "global",
-			Kind:    "override",
-			RuleID:  ".m.rule.contains_display_name",
-			Default: true,
-			Enabled: true,
-			Actions: `["notify",{"set_tweak":"sound","value":"default"},{"set_tweak":"highlight","value":true}]`,
-		},
-		// .m.rule.roomnotif - @room 提及
-		{
-			UserID:     userID,
-			Scope:      "global",
-			Kind:       "override",
-			RuleID:     ".m.rule.roomnotif",
-			Default:    true,
-			Enabled:    true,
-			Conditions: `[{"kind":"event_match","key":"content.body","pattern":"@room"}]`,
-			Actions:    `["notify",{"set_tweak":"highlight","value":true}]`,
-		},
+	conn := db.GetDB()
+	if _, err := repairUntouchedMasterRules(conn, userID); err != nil {
+		return err
 	}
-
-	for _, rule := range defaultRules {
-		rule.CreatedAt = time.Now()
-		rule.UpdatedAt = time.Now()
-		db.GetDB().Create(&rule)
+	res := conn.Where("user_id = ? AND scope = ? AND kind = ? AND rule_id = ?", userID, scope, kind, ruleID).Delete(&PushRule{})
+	if res.Error != nil {
+		return res.Error
 	}
+	if res.RowsAffected == 0 {
+		return nil
+	}
+	if err := bumpPushRuleTimestamps(conn, userID, scope); err != nil {
+		return err
+	}
+	return touchPushRuleRevision(conn, userID)
 }
 
 // NotifyEvent 评估事件并发送推送通知.
@@ -402,33 +308,20 @@ func (ps *PushService) NotifyEvent(event *MatrixEvent, room *MatrixRoom) {
 	}
 }
 
-// evaluateRules 评估推送规则.
+// evaluateRules returns the actions of the first matching enabled rule.
+// Kinds and defaults use the same order as the client ruleset. An empty
+// action list does not notify, matching an enabled .m.rule.master.
 func (ps *PushService) evaluateRules(userID string, event *MatrixEvent, room *MatrixRoom) (bool, []PushAction) {
-	// 获取用户的推送规则
 	var rules []PushRule
+	db.GetDB().Where("user_id = ? AND scope = ? AND enabled = ?", userID, "global", true).Find(&rules)
+	sortPushRules(rules)
 
-	db.GetDB().Where("user_id = ? AND scope = ? AND enabled = ?", userID, "global", true).
-		Order("priority_class DESC, id ASC").
-		Find(&rules)
-
-	// 评估每个规则
-	for _, rule := range rules {
-		if ps.matchesRule(&rule, event, room, userID) {
-			var actions []PushAction
-			err := json.Unmarshal([]byte(rule.Actions), &actions)
-			if err == nil {
-				// 检查是否是 dont_notify
-				for _, action := range actions {
-					if action.Action == "dont_notify" {
-						return false, nil
-					}
-				}
-
-				return true, actions
-			}
+	for i := range rules {
+		if !ps.matchesRule(&rules[i], event, room, userID) {
+			continue
 		}
+		return interpretPushActions(rules[i].Actions)
 	}
-
 	return false, nil
 }
 
@@ -453,15 +346,19 @@ func (ps *PushService) matchesRule(rule *PushRule, event *MatrixEvent, room *Mat
 		return rule.RuleID == event.Sender
 	}
 
-	// 评估条件
 	if rule.Conditions == "" {
 		return false
 	}
 
 	var conditions []PushCondition
-	err := json.Unmarshal([]byte(rule.Conditions), &conditions)
-	if err != nil {
+	if err := json.Unmarshal([]byte(rule.Conditions), &conditions); err != nil {
 		return false
+	}
+	// An empty condition list matches every event. The spec master rule uses
+	// that to mute the account when it is enabled. A blank column does not:
+	// older rows left it empty because they had no conditions to store.
+	if len(conditions) == 0 {
+		return rule.Kind == "override" || rule.Kind == "underride"
 	}
 
 	for _, cond := range conditions {
@@ -477,7 +374,11 @@ func (ps *PushService) matchesRule(rule *PushRule, event *MatrixEvent, room *Mat
 func (ps *PushService) matchesCondition(cond *PushCondition, event *MatrixEvent, room *MatrixRoom, userID string) bool { //nolint:unparam // param reserved for future use
 	switch cond.Kind {
 	case "event_match":
-		return ps.matchEventField(event, cond.Key, cond.Pattern)
+		pattern := ""
+		if cond.Pattern != nil {
+			pattern = *cond.Pattern
+		}
+		return ps.matchEventField(event, cond.Key, pattern)
 	case "contains_display_name":
 		// 检查消息体是否包含用户的显示名称
 		if body, ok := event.Content["body"].(string); ok {

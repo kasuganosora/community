@@ -220,6 +220,7 @@ func Models() []any {
 		&EventRelation{},
 		&Pusher{},
 		&PushRule{},
+		&PushRuleRevision{},
 		&AppService{},
 		&MatrixRoomUpgrade{},
 		&RoomKeyRequest{},
@@ -250,6 +251,14 @@ func autoMigrate() error {
 		return err
 	}
 	if err := conn.AutoMigrate(Models()...); err != nil {
+		return err
+	}
+	if err := dropPushRuleEnabledDefault(conn); err != nil {
+		return err
+	}
+	// Repair rows already stored enabled by the old GORM default. The window
+	// in repairUntouchedMasterRules skips a master rule the user has since enabled.
+	if _, err := repairUntouchedMasterRules(conn, ""); err != nil {
 		return err
 	}
 	return normalizeGlobalAccountDataRoomID(conn)

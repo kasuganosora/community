@@ -146,21 +146,35 @@ func (s *SyncService) slidingAccountData(userID string, since, until int64, init
 			rooms[roomID] = events
 		}
 	}
-	if initial && s.HS != nil && s.HS.Push != nil {
-		if rules, err := s.HS.Push.GetPushRules(userID); err == nil {
-			has := false
-			for _, ev := range global {
-				if ev.Type == "m.push_rules" {
-					has = true
-					break
-				}
-			}
-			if !has {
-				global = append(global, slidingAccountEvent{Type: "m.push_rules", Content: map[string]any{"global": rules.Global}})
-			}
+	global = s.attachSlidingPushRules(userID, since, until, initial, global)
+	return global, rooms
+}
+
+// attachSlidingPushRules publishes m.push_rules on initial sliding sync and
+// on an incremental poll whose since/pos window contains a push-rule change.
+func (s *SyncService) attachSlidingPushRules(userID string, since, until int64, initial bool, global []slidingAccountEvent) []slidingAccountEvent {
+	if s.HS == nil || s.HS.Push == nil {
+		return global
+	}
+	include := initial || since <= 0
+	if !include {
+		changed, err := s.HS.Push.EnsureDefaultRules(userID)
+		if err != nil || (!changed && !s.pushRulesChangedSince(userID, since, until)) {
+			return global
 		}
 	}
-	return global, rooms
+	rules, err := s.HS.Push.GetPushRules(userID)
+	if err != nil {
+		return global
+	}
+	content := map[string]any{"global": rules.Global}
+	for i := range global {
+		if global[i].Type == "m.push_rules" {
+			global[i].Content = content
+			return global
+		}
+	}
+	return append(global, slidingAccountEvent{Type: "m.push_rules", Content: content})
 }
 
 func (s *SyncService) accountEvents(userID, roomID string, since, until int64, initial bool) []slidingAccountEvent {

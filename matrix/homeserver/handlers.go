@@ -3044,11 +3044,32 @@ func handleSetPushRule(c *gin.Context) {
 		return
 	}
 
-	actionsJSON, _ := json.Marshal(body.Actions)       //nolint:errchkjson // body.Actions is []string, always safe
-	conditionsJSON, _ := json.Marshal(body.Conditions) //nolint:errchkjson // body.Conditions is []string, always safe
+	actionsJSON, _ := json.Marshal(body.Actions)       //nolint:errchkjson // body.Actions is []any, always safe
+	conditionsJSON, _ := json.Marshal(body.Conditions) //nolint:errchkjson // body.Conditions is a struct slice, always safe
+
+	if hs.Push == nil {
+		c.JSON(http.StatusInternalServerError, MatrixError{ErrCode: "M_INTERNAL_ERROR", Error: "Push service unavailable"})
+		return
+	}
+	if _, err = hs.Push.EnsureDefaultRules(userID); err != nil {
+		c.JSON(http.StatusInternalServerError, MatrixError{ErrCode: "M_INTERNAL_ERROR", Error: err.Error()})
+		return
+	}
+
+	// PUT replaces actions and conditions. It does not carry enabled, so an
+	// existing rule keeps its current value. A new rule starts enabled.
+	enabled := true
+	var existing PushRule
+	findErr := db.GetDB().Where("user_id = ? AND scope = ? AND kind = ? AND rule_id = ?", userID, scope, kind, ruleID).First(&existing).Error
+	if findErr == nil {
+		enabled = existing.Enabled
+	} else if !errors.Is(findErr, gorm.ErrRecordNotFound) {
+		c.JSON(http.StatusInternalServerError, MatrixError{ErrCode: "M_INTERNAL_ERROR", Error: findErr.Error()})
+		return
+	}
 
 	rule := &PushRule{
-		Enabled:    true,
+		Enabled:    enabled,
 		Actions:    string(actionsJSON),
 		Conditions: string(conditionsJSON),
 		Pattern:    body.Pattern,
@@ -3140,23 +3161,10 @@ func handleSetPushRuleActions(c *gin.Context) {
 		return
 	}
 
-	actionsJSON, _ := json.Marshal(body.Actions) //nolint:errchkjson // []string, always safe
-	err = db.GetDB().Model(&PushRule{}).
-		Where("user_id = ? AND scope = ? AND kind = ? AND rule_id = ?", userID, scope, kind, ruleID).
-		Update("actions", string(actionsJSON)).Error
-	if err != nil {
-		c.JSON(http.StatusNotFound, MatrixError{
-			ErrCode: "M_NOT_FOUND",
-			Error:   "Push rule not found",
-		})
-
-		return
-	}
-
-	hs := GetHomeServer()
-	go hs.NotifyUser(userID)
-
-	c.JSON(http.StatusOK, gin.H{})
+	actionsJSON, _ := json.Marshal(body.Actions) //nolint:errchkjson // []any, always safe
+	writePushRuleColumns(c, userID, scope, kind, ruleID, map[string]any{
+		"actions": string(actionsJSON),
+	})
 }
 
 // GetPushRuleEnabled 获取推送规则启用状态.
@@ -3202,21 +3210,48 @@ func handleSetPushRuleEnabled(c *gin.Context) {
 		return
 	}
 
-	err = db.GetDB().Model(&PushRule{}).
-		Where("user_id = ? AND scope = ? AND kind = ? AND rule_id = ?", userID, scope, kind, ruleID).
-		Update("enabled", body.Enabled).Error
-	if err != nil {
-		c.JSON(http.StatusNotFound, MatrixError{
-			ErrCode: "M_NOT_FOUND",
-			Error:   "Push rule not found",
-		})
+	writePushRuleColumns(c, userID, scope, kind, ruleID, map[string]any{
+		"enabled": body.Enabled,
+	})
+}
 
+// writePushRuleColumns updates one rule after defaults exist.
+// RowsAffected is zero both when the rule is missing and when SQLite reports
+// an unchanged write, so a missing rule is confirmed with a count before
+// returning M_NOT_FOUND.
+func writePushRuleColumns(c *gin.Context, userID, scope, kind, ruleID string, values map[string]any) {
+	hs := GetHomeServer()
+	if hs == nil || hs.Push == nil {
+		c.JSON(http.StatusInternalServerError, MatrixError{ErrCode: "M_INTERNAL_ERROR", Error: "Push service unavailable"})
 		return
 	}
-
-	hs := GetHomeServer()
+	if _, err := hs.Push.EnsureDefaultRules(userID); err != nil {
+		c.JSON(http.StatusInternalServerError, MatrixError{ErrCode: "M_INTERNAL_ERROR", Error: err.Error()})
+		return
+	}
+	values["updated_at"] = time.Now()
+	res := db.GetDB().Model(&PushRule{}).
+		Where("user_id = ? AND scope = ? AND kind = ? AND rule_id = ?", userID, scope, kind, ruleID).
+		Updates(values)
+	if res.Error != nil {
+		c.JSON(http.StatusInternalServerError, MatrixError{ErrCode: "M_INTERNAL_ERROR", Error: res.Error.Error()})
+		return
+	}
+	if res.RowsAffected == 0 {
+		var count int64
+		err := db.GetDB().Model(&PushRule{}).
+			Where("user_id = ? AND scope = ? AND kind = ? AND rule_id = ?", userID, scope, kind, ruleID).
+			Count(&count).Error
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, MatrixError{ErrCode: "M_INTERNAL_ERROR", Error: err.Error()})
+			return
+		}
+		if count == 0 {
+			c.JSON(http.StatusNotFound, MatrixError{ErrCode: "M_NOT_FOUND", Error: "Push rule not found"})
+			return
+		}
+	}
 	go hs.NotifyUser(userID)
-
 	c.JSON(http.StatusOK, gin.H{})
 }
 
