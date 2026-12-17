@@ -261,6 +261,9 @@ func autoMigrate() error {
 	if _, err := repairUntouchedMasterRules(conn, ""); err != nil {
 		return err
 	}
+	// Best-effort and bounded. A failure here must not block startup; the
+	// read path still prefers room state when the columns are empty.
+	logBackfillFailure(backfillMemberProfileColumns(conn))
 	return normalizeGlobalAccountDataRoomID(conn)
 }
 

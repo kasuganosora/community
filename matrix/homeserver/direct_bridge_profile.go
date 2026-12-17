@@ -276,14 +276,21 @@ func (hs *HomeServer) bridgeGhostProfile(ctx context.Context, userID string) (ma
 		}
 		return map[string]any{"displayname": bridgePublicDisplayName(*account), "avatar_url": hs.defaultBridgeAvatar(*account)}, true
 	}
-	profile := map[string]any{"displayname": "", "avatar_url": ""}
+	name := ""
 	if member.DisplayName != nil {
-		profile["displayname"] = *member.DisplayName
+		name = strings.TrimSpace(*member.DisplayName)
 	}
+	if name == "" {
+		name = bridgePublicDisplayName(*account)
+	}
+	avatar := ""
 	if member.AvatarURL != nil && validBridgeMXC(*member.AvatarURL) {
-		profile["avatar_url"] = *member.AvatarURL
+		avatar = *member.AvatarURL
 	}
-	return profile, true
+	if avatar == "" {
+		avatar = hs.defaultBridgeAvatar(*account)
+	}
+	return map[string]any{"displayname": name, "avatar_url": avatar}, true
 }
 
 func (hs *HomeServer) bridgeCompatibleProfileAvatar(ctx context.Context, userID string, account models.Account) string {

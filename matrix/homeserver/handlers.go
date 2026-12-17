@@ -1033,16 +1033,30 @@ func handleGetRoomMembers(c *gin.Context) {
 		members = filtered
 	}
 
+	memberStates := loadMemberStateContent(c.Request.Context(), roomID, members)
+	needProfiles := make([]string, 0, len(members))
+	for _, m := range members {
+		name, avatar := displayedMemberFields(m.DisplayName, m.AvatarURL, memberStates[m.UserID], nil)
+		if name == "" || avatar == "" {
+			needProfiles = append(needProfiles, m.UserID)
+		}
+	}
+	published := hs.publishedProfilesFor(c.Request.Context(), needProfiles)
+
 	chunk := make([]gin.H, 0, len(members))
 
 	for _, m := range members {
-		content := gin.H{"membership": string(m.Membership)} //nolint:goconst
-		if m.DisplayName != nil {
-			content["displayname"] = *m.DisplayName
+		var extra *memberProfile
+		if profile, ok := published[m.UserID]; ok {
+			extra = &profile
 		}
-
-		if m.AvatarURL != nil {
-			content["avatar_url"] = *m.AvatarURL
+		name, avatar := displayedMemberFields(m.DisplayName, m.AvatarURL, memberStates[m.UserID], extra)
+		content := gin.H{"membership": string(m.Membership)} //nolint:goconst
+		if name != "" {
+			content["displayname"] = name
+		}
+		if avatar != "" {
+			content["avatar_url"] = avatar
 		}
 
 		stateKey := m.UserID
@@ -1103,7 +1117,7 @@ func handleGetJoinedMembers(c *gin.Context) {
 	accounts := make(map[string]models.Account, len(localparts))
 	for start := 0; start < len(localparts); start += 500 {
 		var batch []models.Account
-		if err := db.GetDB().WithContext(c.Request.Context()).Where("username IN ?", localparts[start:min(start+500, len(localparts))]).Find(&batch).Error; err != nil {
+		if err := db.GetDB().WithContext(c.Request.Context()).Where("username IN ? AND domain IS NULL", localparts[start:min(start+500, len(localparts))]).Find(&batch).Error; err != nil {
 			logHistoryError("joined_members", roomID, userID, "accounts", err)
 			break
 		}
@@ -1713,66 +1727,29 @@ func handleSetTyping(c *gin.Context) {
 
 // ===== 用户档案 =====
 
-func handleGetProfile(c *gin.Context) {
-	userID := c.Param("userId")
-
+func writeClientProfile(c *gin.Context, field string) {
 	hs := GetHomeServer()
-	if profile, ok := hs.bridgeGhostProfile(c.Request.Context(), userID); ok {
-		c.JSON(http.StatusOK, profile)
+	if hs == nil {
+		c.JSON(http.StatusNotFound, gin.H{"errcode": "M_NOT_FOUND", "error": "User not found"})
 		return
 	}
-	// 获取用户档案
-	accountID, err := hs.Auth.GetLocalAccountID(userID)
-	if err != nil {
+	body, ok := hs.clientProfile(c.Request.Context(), c.Param("userId"), field)
+	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{
 			"errcode": "M_NOT_FOUND",
 			"error":   "User not found", //nolint:goconst
 		})
-
 		return
 	}
+	c.JSON(http.StatusOK, body)
+}
 
-	// 获取社区账户信息
-	var account models.Account
-	if err := db.GetDB().First(&account, accountID).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
-			"errcode": "M_NOT_FOUND",
-			"error":   "User not found",
-		})
-
-		return
-	}
-
-	avatarURL := hs.bridgeCompatibleProfileAvatar(c.Request.Context(), userID, account)
-
-	c.JSON(http.StatusOK, gin.H{
-		"displayname": account.DisplayName,
-		"avatar_url":  avatarURL,
-	})
+func handleGetProfile(c *gin.Context) {
+	writeClientProfile(c, "")
 }
 
 func handleGetDisplayName(c *gin.Context) {
-	targetUserID := c.Param("userId")
-	if profile, ok := GetHomeServer().bridgeGhostProfile(c.Request.Context(), targetUserID); ok {
-		c.JSON(http.StatusOK, gin.H{"displayname": profile["displayname"]})
-		return
-	}
-
-	localpart, _, ok := ParseMatrixUserID(targetUserID)
-
-	if !ok {
-		localpart = targetUserID
-	}
-
-	var account models.Account
-	err := db.GetDB().Where("username = ?", localpart).First(&account).Error
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"errcode": "M_NOT_FOUND", "error": "User not found"})
-
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{"displayname": account.DisplayName})
+	writeClientProfile(c, "displayname")
 }
 
 func handleSetDisplayName(c *gin.Context) {
@@ -1797,45 +1774,30 @@ func handleSetDisplayName(c *gin.Context) {
 		return
 	}
 
-	localpart, _, ok := ParseMatrixUserID(userID)
-	if !ok {
-		localpart = userID
+	hs := GetHomeServer()
+	if hs == nil {
+		c.JSON(http.StatusNotFound, gin.H{"errcode": "M_NOT_FOUND", "error": "User not found"})
+		return
+	}
+	account, err := hs.localAccountForProfile(c.Request.Context(), userID)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"errcode": "M_NOT_FOUND", "error": "User not found"})
+		return
+	}
+	result := db.GetDB().Model(&models.Account{}).Where("id = ? AND domain IS NULL", account.Id).Update("display_name", req.DisplayName)
+	if result.Error != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"errcode": "M_UNKNOWN", "error": "Failed to update display name"})
+		return
 	}
 
-	db.GetDB().Model(&models.Account{}).Where("username = ?", localpart).Update("display_name", req.DisplayName)
-
 	// Propagate displayname change to m.room.member events in all joined rooms
-	hs := GetHomeServer()
 	propagateProfileChange(hs, userID, "displayname", req.DisplayName)
 
 	c.JSON(http.StatusOK, gin.H{})
 }
 
 func handleGetAvatarURL(c *gin.Context) {
-	targetUserID := c.Param("userId")
-	if profile, ok := GetHomeServer().bridgeGhostProfile(c.Request.Context(), targetUserID); ok {
-		c.JSON(http.StatusOK, gin.H{"avatar_url": profile["avatar_url"]})
-		return
-	}
-
-	localpart, _, ok := ParseMatrixUserID(targetUserID)
-
-	if !ok {
-		localpart = targetUserID
-	}
-
-	var account models.Account
-	err := db.GetDB().Where("username = ?", localpart).First(&account).Error
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"errcode": "M_NOT_FOUND", "error": "User not found"})
-
-		return
-	}
-
-	hs := GetHomeServer()
-	avatarURL := hs.bridgeCompatibleProfileAvatar(c.Request.Context(), targetUserID, account)
-
-	c.JSON(http.StatusOK, gin.H{"avatar_url": avatarURL})
+	writeClientProfile(c, "avatar_url")
 }
 
 func handleSetAvatarURL(c *gin.Context) {
@@ -1860,16 +1822,22 @@ func handleSetAvatarURL(c *gin.Context) {
 		return
 	}
 
-	localpart, _, ok := ParseMatrixUserID(userID)
-	if !ok {
-		localpart = userID
+	hs := GetHomeServer()
+	if hs == nil {
+		c.JSON(http.StatusNotFound, gin.H{"errcode": "M_NOT_FOUND", "error": "User not found"})
+		return
+	}
+	account, accountErr := hs.localAccountForProfile(c.Request.Context(), userID)
+	if accountErr != nil {
+		c.JSON(http.StatusNotFound, gin.H{"errcode": "M_NOT_FOUND", "error": "User not found"})
+		return
 	}
 
 	err = db.GetDB().WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		if err := pinMatrixMedia(tx, req.AvatarURL); err != nil {
 			return err
 		}
-		return tx.Model(&models.Account{}).Where("username = ? AND (domain IS NULL OR domain = '')", localpart).Update("avatar", req.AvatarURL).Error
+		return tx.Model(&models.Account{}).Where("id = ? AND domain IS NULL", account.Id).Update("avatar", req.AvatarURL).Error
 	})
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"errcode": "M_INVALID_PARAM", "error": "Avatar is unavailable"})
@@ -1877,7 +1845,6 @@ func handleSetAvatarURL(c *gin.Context) {
 	}
 
 	// Propagate avatar change to m.room.member events in all joined rooms
-	hs := GetHomeServer()
 	propagateProfileChange(hs, userID, "avatar_url", req.AvatarURL)
 
 	c.JSON(http.StatusOK, gin.H{})

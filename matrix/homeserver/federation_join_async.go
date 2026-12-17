@@ -427,7 +427,9 @@ func (r *RoomService) writeJoinBatch(ctx context.Context, roomID string, batch [
 				for _, e := range list {
 					m, _ := e.Content["membership"].(string)
 					if m != "" && !present[*e.StateKey] {
-						members = append(members, &MatrixRoomMember{RoomID: roomID, UserID: *e.StateKey, Membership: MembershipState(m), EventID: e.EventID})
+						member := &MatrixRoomMember{RoomID: roomID, UserID: *e.StateKey, Membership: MembershipState(m), EventID: e.EventID}
+						assignMemberProfile(member, e.Content)
+						members = append(members, member)
 					}
 				}
 				if len(members) > 0 {

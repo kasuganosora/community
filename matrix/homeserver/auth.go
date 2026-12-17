@@ -705,15 +705,22 @@ func (a *AuthService) VerifyUserPassword(matrixUserID, password string) bool {
 	return !on && err == nil
 }
 
+// GetLocalAccountID returns the local account id for a Matrix user of this
+// server. The Matrix domain must be this server, and the row must be a local
+// account (domain IS NULL). A remote ActivityPub account with the same
+// username is never selected.
 func (a *AuthService) GetLocalAccountID(matrixUserID string) (uint64, error) {
-	localpart, _, ok := ParseMatrixUserID(matrixUserID)
-	if !ok {
+	if a == nil || a.HS == nil || a.HS.Config == nil || a.HS.Config.ServerName == "" {
+		return 0, stderrors.New("invalid matrix user id")
+	}
+	localpart, domain, ok := ParseMatrixUserID(matrixUserID)
+	if !ok || localpart == "" || domain != a.HS.Config.ServerName {
 		return 0, stderrors.New("invalid matrix user id")
 	}
 
 	var account models.Account
 
-	err := db.GetDB().Where("username = ?", localpart).First(&account).Error
+	err := db.GetDB().Where("username = ? AND domain IS NULL", localpart).First(&account).Error
 	if err != nil {
 		return 0, err
 	}
