@@ -401,6 +401,9 @@ func handleClientSignaturesUpload(c *gin.Context) {
 		return
 	}
 	failures := make(map[string]map[string]gin.H)
+	// One device-list update per user is enough for /sync. Clients refetch
+	// the whole user when their own id appears in device_lists.changed.
+	changedUsers := make(map[string]struct{})
 	for user, objects := range request {
 		for id, object := range objects {
 			if err := uploadObjectSignatures(db.GetDB(), getUserID(c), user, id, object); err != nil {
@@ -408,7 +411,18 @@ func handleClientSignaturesUpload(c *gin.Context) {
 					failures[user] = make(map[string]gin.H)
 				}
 				failures[user][id] = gin.H{"errcode": "M_INVALID_SIGNATURE", "error": err.Error()}
+				continue
 			}
+			changedUsers[user] = struct{}{}
+			if hs := GetHomeServer(); hs != nil {
+				hs.KeyStore.InvalidateDeviceKey(user, id)
+			}
+		}
+	}
+	if hs := GetHomeServer(); hs != nil && hs.DeviceList != nil {
+		deviceID := c.GetString("device_id")
+		for user := range changedUsers {
+			_ = hs.DeviceList.RecordDeviceChange(user, deviceID, "changed")
 		}
 	}
 	c.JSON(200, gin.H{"failures": failures})

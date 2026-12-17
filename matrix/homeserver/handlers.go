@@ -2489,7 +2489,7 @@ func handleKeysUpload(c *gin.Context) {
 	}
 
 	hs := GetHomeServer()
-	keyStore := NewKeyStore(hs)
+	keyStore := activeKeyStore(hs)
 
 	resp, err := keyStore.UploadDeviceKeys(userID, deviceID, &req)
 	if err != nil {
@@ -2529,7 +2529,7 @@ func handleKeysQuery(c *gin.Context) {
 	}
 
 	hs := GetHomeServer()
-	keyStore := NewKeyStore(hs)
+	keyStore := activeKeyStore(hs)
 
 	// Split request into local and remote users
 	localReq := &QueryKeysRequest{DeviceKeys: make(map[string][]string)}
