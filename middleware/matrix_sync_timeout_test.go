@@ -21,6 +21,7 @@ func TestMatrixSyncTimeoutBudget(t *testing.T) {
 		{"ordinary route", http.MethodGet, "/api/v1/timelines/home?timeout=30000", 30 * time.Second},
 		{"matrix login", http.MethodGet, "/_matrix/client/v3/login", 30 * time.Second},
 		{"wrong method", http.MethodPost, "/_matrix/client/v3/sync?timeout=30000", 30 * time.Second},
+		{"sliding sync", http.MethodPost, "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync?timeout=30000", 60 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			router := gin.New()

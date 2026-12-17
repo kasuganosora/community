@@ -50,6 +50,8 @@ func RegisterRoutes(r gin.IRouter) {
 
 	// 版本信息
 	r.GET("/_matrix/client/versions", handleVersions)
+	// Unstable Simplified Sliding Sync (MSC4186) used by the Matrix Rust SDK.
+	RegisterSlidingSyncRoutes(r)
 	r.GET("/_matrix/client/r0/register/email/requestToken", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{}) })
 	// Note: /_matrix/federation/v1/version is registered in RegisterFederationRoutes
 
@@ -485,9 +487,10 @@ func handleVersions(c *gin.Context) {
 			"v1.11",
 		},
 		"unstable_features": gin.H{
-			"org.matrix.e2e_cross_signing": true,
-			"org.matrix.msc2815":           true,
-			"org.matrix.msc3882":           true,
+			"org.matrix.e2e_cross_signing":  true,
+			"org.matrix.msc2815":            true,
+			"org.matrix.msc3882":            true,
+			"org.matrix.simplified_msc3575": true,
 		},
 	})
 }

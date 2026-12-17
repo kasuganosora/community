@@ -35,6 +35,16 @@ func toDeviceAck(token string) string {
 }
 
 func (s *SyncService) getToDeviceMessages(userID, deviceID, since string) (*SyncToDevice, string, error) {
+	return s.getToDeviceMessagesLimited(userID, deviceID, since, 100)
+}
+
+// getToDeviceMessagesLimited opens a batch of at most limit messages.
+// An existing unacknowledged batch is returned in full so a later request with
+// a smaller limit cannot drop events the client has not acknowledged yet.
+func (s *SyncService) getToDeviceMessagesLimited(userID, deviceID, since string, limit int) (*SyncToDevice, string, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 100
+	}
 	result := &SyncToDevice{Events: make([]*ToDeviceEvent, 0)}
 	conn := s.syncDB()
 	var batch MatrixSyncToDeviceBatch
@@ -75,7 +85,11 @@ func (s *SyncService) getToDeviceMessages(userID, deviceID, since string) (*Sync
 			batch.MessageIDs = nil
 		}
 		var messages []MatrixToDeviceMessage
-		query := tx.Where("target_user = ? AND target_device = ?", userID, deviceID).Order("id ASC").Limit(100)
+		fetchLimit := limit
+		if n := len(batch.MessageIDs); batch.BatchID != "" && n > fetchLimit {
+			fetchLimit = n
+		}
+		query := tx.Where("target_user = ? AND target_device = ?", userID, deviceID).Order("id ASC").Limit(fetchLimit)
 		if batch.BatchID != "" {
 			query = query.Where("id IN ?", batch.MessageIDs)
 		}

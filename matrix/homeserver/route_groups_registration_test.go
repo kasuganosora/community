@@ -58,6 +58,7 @@ func TestAllRouteGroupsRegisterCleanly(t *testing.T) {
 		seen[rt.Method+" "+rt.Path] = true
 	}
 	for _, want := range []string{
+		"POST /_matrix/client/unstable/org.matrix.simplified_msc3575/sync",
 		"GET /_matrix/client/v3/account/whoami",
 		"POST /_matrix/client/v3/account/password",
 		"POST /_matrix/client/v3/account/password/email/requestToken",
