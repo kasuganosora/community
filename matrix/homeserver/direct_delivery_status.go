@@ -414,7 +414,11 @@ func (hs *HomeServer) publishDirectDeliveryFeedback(ctx context.Context) {
 			data.RoomID = &job.RoomID
 			data.DataType = dataType
 			data.Content = map[string]any{"events": entries}
-			if err := conn.Save(&data).Error; err != nil {
+			if data.ID == 0 {
+				if err := upsertAccountData(conn, userID, dataType, &job.RoomID, data.Content); err != nil {
+					return err
+				}
+			} else if err := conn.Save(&data).Error; err != nil {
 				return err
 			}
 			return conn.Model(&job).Updates(map[string]any{"delivery_feedback_state": status.State, "delivery_feedback_at": time.Now()}).Error

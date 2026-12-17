@@ -381,13 +381,17 @@ func (MatrixReceipt) TableName() string {
 
 // ===== MatrixAccountData 账户数据 =====
 
-// MatrixAccountData 账户数据.
+// MatrixAccountData is per-user account data, either global or scoped to one room.
+// Global rows store an empty room_id. The unique index rejects concurrent inserts
+// of the same (user_id, room_id, data_type). Startup deduplicates existing rows
+// and rewrites legacy NULL room ids to "" because a SQL unique index treats NULL
+// as distinct and would not cover global rows otherwise.
 type MatrixAccountData struct {
-	ID       uint64         `gorm:"primaryKey;autoIncrement"         json:"id"`
-	UserID   string         `gorm:"index;type:varchar(255);not null" json:"user_id"`
-	RoomID   *string        `gorm:"index;type:varchar(255)"          json:"room_id"`
-	DataType string         `gorm:"type:varchar(64);not null"        json:"type"`
-	Content  map[string]any `gorm:"type:text;serializer:json"        json:"content"`
+	ID       uint64         `gorm:"primaryKey;autoIncrement"                                                                                          json:"id"`
+	UserID   string         `gorm:"uniqueIndex:uidx_matrix_account_data,priority:1;index;type:varchar(255);not null"                                  json:"user_id"`
+	RoomID   *string        `gorm:"uniqueIndex:uidx_matrix_account_data,priority:2;index;type:varchar(255)"                                           json:"room_id"`
+	DataType string         `gorm:"uniqueIndex:uidx_matrix_account_data,priority:3;type:varchar(64);not null"                                         json:"type"`
+	Content  map[string]any `gorm:"type:text;serializer:json"                                                                                         json:"content"`
 
 	CreatedAt *time.Time `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt *time.Time `gorm:"autoUpdateTime" json:"updated_at"`

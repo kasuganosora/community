@@ -12,9 +12,13 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/kasuganosora/community/db"
+	"github.com/kasuganosora/community/db/database"
+	"github.com/kasuganosora/community/db/dialect"
 	"github.com/kasuganosora/community/log"
 	"github.com/kasuganosora/community/models"
 	"github.com/kasuganosora/community/twofactor"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ===== 账户管理实现 =====
@@ -284,17 +288,11 @@ func (as *AccountService) DeactivateAccount(userID string, req *DeactivateReques
 	return nil
 }
 
-// GetAccountData 获取账户数据.
+// GetAccountData returns one account-data document. Global data matches a NULL
+// or empty room id. The newest row wins if legacy duplicates are still present.
 func (as *AccountService) GetAccountData(userID, dataType string, roomID *string) (*AccountData, error) {
-	query := db.GetDB().Where("user_id = ? AND data_type = ?", userID, dataType)
-	if roomID != nil {
-		query = query.Where("room_id = ?", *roomID)
-	} else {
-		query = query.Where("room_id IS NULL")
-	}
-
 	var data MatrixAccountData
-	err := query.First(&data).Error
+	err := accountDataScope(db.GetDB(), userID, dataType, roomID).Order("id DESC").First(&data).Error
 	if err != nil {
 		return nil, err
 	}
@@ -305,38 +303,81 @@ func (as *AccountService) GetAccountData(userID, dataType string, roomID *string
 	}, nil
 }
 
-// SetAccountData 设置账户数据.
+// SetAccountData inserts or replaces one account-data document.
 func (as *AccountService) SetAccountData(userID, dataType string, roomID *string, content map[string]any) error {
-	// 查找现有数据
-	var existing MatrixAccountData
+	return upsertAccountData(db.GetDB(), userID, dataType, roomID, content)
+}
 
-	query := db.GetDB().Where("user_id = ? AND data_type = ?", userID, dataType)
+// accountDataScope matches one identity. Global data is room_id NULL (legacy)
+// or "" (rows written after the unique index).
+func accountDataScope(conn *gorm.DB, userID, dataType string, roomID *string) *gorm.DB {
+	query := conn.Where("user_id = ? AND data_type = ?", userID, dataType)
+	if roomID == nil || *roomID == "" {
+		return query.Where("room_id IS NULL OR room_id = ?", "")
+	}
+	return query.Where("room_id = ?", *roomID)
+}
+
+// upsertAccountData inserts or replaces one account-data row. The unique index
+// decides the race: a concurrent insert updates the winning row instead of
+// creating a second one.
+func upsertAccountData(conn *gorm.DB, userID, dataType string, roomID *string, content map[string]any) error {
+	scope := ""
 	if roomID != nil {
-		query = query.Where("room_id = ?", *roomID)
-	} else {
-		query = query.Where("room_id IS NULL")
+		scope = *roomID
 	}
-
-	result := query.First(&existing)
-
-	if result.Error == nil {
-		// 更新
-		existing.Content = content
-
-		return db.GetDB().Save(&existing).Error
+	encoded, err := json.Marshal(content)
+	if err != nil {
+		return err
 	}
-
-	// 创建新记录
-	newData := &MatrixAccountData{
-		UserID:   userID,
-		DataType: dataType,
-		Content:  content,
+	now := time.Now()
+	room := scope
+	row := &MatrixAccountData{
+		UserID:    userID,
+		DataType:  dataType,
+		RoomID:    &room,
+		Content:   content,
+		UpdatedAt: &now,
 	}
-	if roomID != nil {
-		newData.RoomID = roomID
-	}
+	return conn.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "user_id"}, {Name: "room_id"}, {Name: "data_type"}},
+		DoUpdates: clause.Assignments(map[string]any{
+			"content":    string(encoded),
+			"updated_at": now,
+		}),
+	}).Create(row).Error
+}
 
-	return db.GetDB().Create(newData).Error
+// dedupeMatrixAccountData keeps the newest row (highest id) for each
+// (user_id, room, type). NULL and "" room ids are the same global scope.
+// It is a no-op when the table or its columns are not there yet. Call it
+// before adding uidx_matrix_account_data so AutoMigrate does not fail on
+// duplicates left by the old check-then-insert.
+func dedupeMatrixAccountData(conn *gorm.DB) error {
+	if conn == nil || database.IsXmlMode() || !conn.Migrator().HasTable(&MatrixAccountData{}) {
+		return nil
+	}
+	for _, column := range []string{"id", "user_id", "room_id", "data_type"} {
+		if !conn.Migrator().HasColumn(&MatrixAccountData{}, column) {
+			return nil
+		}
+	}
+	quote := func(name string) string { return dialect.Quote(conn, name) }
+	table, id, user, room, kind := quote("matrix_account_data"), quote("id"), quote("user_id"), quote("room_id"), quote("data_type")
+	stmt := fmt.Sprintf(`DELETE FROM %s WHERE %s NOT IN (SELECT %s FROM (SELECT MAX(%s) AS %s FROM %s GROUP BY %s, COALESCE(%s, ''), %s) AS keepers)`,
+		table, id, id, id, id, table, user, room, kind)
+	return conn.Exec(stmt).Error
+}
+
+// normalizeGlobalAccountDataRoomID rewrites legacy NULL room ids to "" so the
+// unique index covers global account data.
+func normalizeGlobalAccountDataRoomID(conn *gorm.DB) error {
+	if conn == nil || database.IsXmlMode() || !conn.Migrator().HasTable(&MatrixAccountData{}) {
+		return nil
+	}
+	table := dialect.Quote(conn, "matrix_account_data")
+	room := dialect.Quote(conn, "room_id")
+	return conn.Exec("UPDATE " + table + " SET " + room + " = '' WHERE " + room + " IS NULL").Error
 }
 
 // Whoami 获取当前用户信息.

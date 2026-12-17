@@ -1029,8 +1029,8 @@ func (s *SyncService) getPresenceEvents(userID string, joinedRooms []string, sin
 // getIgnoredUsers returns the set of ignored user IDs from account data.
 func (s *SyncService) getIgnoredUsers(userID string) map[string]bool {
 	var data MatrixAccountData
-	err := s.syncDB().Where("user_id = ? AND data_type = ? AND room_id IS NULL",
-		userID, "m.ignored_user_list").First(&data).Error
+	err := s.syncDB().Where("user_id = ? AND data_type = ? AND (room_id IS NULL OR room_id = '')",
+		userID, "m.ignored_user_list").Order("id DESC").First(&data).Error
 	if err != nil {
 		return nil
 	}
@@ -1301,7 +1301,7 @@ func (s *SyncService) getReceiptsForUser(roomID, userID string, since int64) map
 func (s *SyncService) getAccountData(userID string, since int64) *SyncAccountData {
 	var accountData []MatrixAccountData
 
-	query := s.syncDB().Where("user_id = ?", userID).Where("room_id IS NULL")
+	query := s.syncDB().Where("user_id = ? AND (room_id IS NULL OR room_id = '')", userID)
 
 	if since > 0 {
 		// Incremental sync: only return account data changed since last sync
@@ -1500,128 +1500,38 @@ func shouldNotify(evt *MatrixEvent) bool {
 	return true
 }
 
-// getDeviceListUpdates returns users whose device lists changed/left since the given timestamp.
-// "changed" = users who joined rooms shared with userID since `since`
-// "left" = users who left all shared rooms with userID since `since`.
+// getDeviceListUpdates returns users whose device lists changed since `since`,
+// plus peers who joined or left rooms shared with userID.
+// changed includes those peers and userID itself when that user's own devices,
+// sessions, or cross-signing keys changed. left is only peers who no longer
+// share a joined room; the syncing user is never listed there.
 func (s *SyncService) getDeviceListUpdates(userID string, joinedRooms []string, since int64) (changed, left []string) {
 	changed = make([]string, 0)
 	left = make([]string, 0)
-
-	if len(joinedRooms) == 0 {
-		return changed, left
-	}
-
-	// Find m.room.member events in joined rooms since the last sync
-	// Use created_at to correctly capture federation events
-	sinceTimeForMembers := time.UnixMilli(since)
-
-	var memberEvents []MatrixEvent
-	s.syncDB().Where("room_id IN ? AND event_type = ? AND created_at > ? AND sender != ?",
-		joinedRooms, string(EventTypeRoomMember), sinceTimeForMembers, userID).
-		Find(&memberEvents)
-
 	changedSet := make(map[string]bool)
 	leftSet := make(map[string]bool)
-
-	// Check if user newly joined any rooms since last sync — all existing members
-	// in those rooms should appear in device_lists.changed
-	for _, roomID := range joinedRooms {
-		if s.userJoinedAfter(roomID, userID, since) {
-			// Newly joined room — add all existing members to changed
-			var existingMembers []MatrixRoomMember
-			s.syncDB().Where("room_id = ? AND membership = ? AND user_id != ?",
-				roomID, MembershipJoin, userID).Find(&existingMembers)
-
-			for _, m := range existingMembers {
-				changedSet[m.UserID] = true
-			}
-		}
-	}
-
-	// Check rooms the user themselves left since last sync.
-	// Users who were in those rooms and are no longer in ANY shared room → device_lists.left
-	leftRooms := s.getLeftRooms(userID, since)
-	if len(leftRooms) > 0 {
-		// Build set of current joined room members for quick lookup
-		currentRoomMemberSet := make(map[string]bool)
-
-		for _, roomID := range joinedRooms {
-			var members []MatrixRoomMember
-			s.syncDB().Where("room_id = ? AND membership = ? AND user_id != ?",
-				roomID, MembershipJoin, userID).Find(&members)
-
-			for _, m := range members {
-				currentRoomMemberSet[m.UserID] = true
-			}
-		}
-
-		// For each left room, find users who were members
-		for _, roomID := range leftRooms {
-			var members []MatrixRoomMember
-			s.syncDB().Where("room_id = ? AND user_id != ?", roomID, userID).Find(&members)
-
-			for _, m := range members {
-				// If this user is not in any currently joined room, they go in device_lists.left
-				if !currentRoomMemberSet[m.UserID] {
-					leftSet[m.UserID] = true
-				}
-			}
-		}
-	}
-
-	for _, evt := range memberEvents {
-		if evt.StateKey == nil {
-			continue
-		}
-
-		targetUser := *evt.StateKey
-		if targetUser == userID {
-			continue
-		}
-
-		membership, _ := evt.Content["membership"].(string)
-		switch membership {
-		case "join":
-			changedSet[targetUser] = true
-			delete(leftSet, targetUser)
-		case "leave", "ban": //nolint:goconst
-			// Only mark as left if no longer sharing any room with the local user
-			var sharedCount int64
-			s.syncDB().Model(&MatrixRoomMember{}).
-				Where("user_id = ? AND membership = ? AND room_id IN ?",
-					targetUser, MembershipJoin, joinedRooms).
-				Count(&sharedCount)
-
-			if sharedCount == 0 {
-				leftSet[targetUser] = true
-				delete(changedSet, targetUser)
-			}
-		}
-	}
-
-	// Also check for new device sessions created by room members since last sync
-	var roomMembers []MatrixRoomMember
-	s.syncDB().Where("room_id IN ? AND membership = ? AND user_id != ?",
-		joinedRooms, MembershipJoin, userID).Find(&roomMembers)
-
+	// Peers who currently share a joined room. The syncing user is added after
+	// the membership scans, which intentionally describe other users only.
 	roomMemberSet := make(map[string]bool)
-	for _, m := range roomMembers {
-		roomMemberSet[m.UserID] = true
+
+	if len(joinedRooms) > 0 {
+		s.collectSharedMemberChanges(userID, joinedRooms, since, changedSet, leftSet, roomMemberSet)
+	}
+	if userID != "" {
+		roomMemberSet[userID] = true
 	}
 	s.addNewSessionUsers(roomMemberSet, changedSet, leftSet, since)
 
-	// Check DeviceListChange records for incoming federation device list updates
+	// Device-list rows cover local key uploads and incoming federation updates.
 	var dlChanges []DeviceListChange
 	s.syncDB().Where("changed_at > ?", since).Find(&dlChanges)
 
 	for _, dlc := range dlChanges {
-		if dlc.UserID == userID {
-			continue
-		}
-
 		switch dlc.ChangeType {
 		case "removed", "left":
 			if roomMemberSet[dlc.UserID] {
+				// Still shared, or this is the syncing user's own device.
+				// Own clients must refetch after a removal; left is not for them.
 				changedSet[dlc.UserID] = true
 				delete(leftSet, dlc.UserID)
 
@@ -1653,6 +1563,98 @@ func (s *SyncService) getDeviceListUpdates(userID string, joinedRooms []string, 
 	}
 
 	return changed, left
+}
+
+// collectSharedMemberChanges records peers who joined or left rooms shared
+// with userID. It does not record userID; own device changes come from
+// sessions and DeviceListChange rows.
+func (s *SyncService) collectSharedMemberChanges(userID string, joinedRooms []string, since int64, changedSet, leftSet, roomMemberSet map[string]bool) {
+	// Member events use created_at so federation arrivals are not missed when
+	// their origin timestamp is older than the last sync token.
+	sinceTimeForMembers := time.UnixMilli(since)
+
+	var memberEvents []MatrixEvent
+	s.syncDB().Where("room_id IN ? AND event_type = ? AND created_at > ? AND sender != ?",
+		joinedRooms, string(EventTypeRoomMember), sinceTimeForMembers, userID).
+		Find(&memberEvents)
+
+	// A room joined since the last sync contributes every other member.
+	for _, roomID := range joinedRooms {
+		if s.userJoinedAfter(roomID, userID, since) {
+			var existingMembers []MatrixRoomMember
+			s.syncDB().Where("room_id = ? AND membership = ? AND user_id != ?",
+				roomID, MembershipJoin, userID).Find(&existingMembers)
+
+			for _, m := range existingMembers {
+				changedSet[m.UserID] = true
+			}
+		}
+	}
+
+	// Peers from rooms this user left, when no joined room is still shared.
+	leftRooms := s.getLeftRooms(userID, since)
+	if len(leftRooms) > 0 {
+		currentRoomMemberSet := make(map[string]bool)
+
+		for _, roomID := range joinedRooms {
+			var members []MatrixRoomMember
+			s.syncDB().Where("room_id = ? AND membership = ? AND user_id != ?",
+				roomID, MembershipJoin, userID).Find(&members)
+
+			for _, m := range members {
+				currentRoomMemberSet[m.UserID] = true
+			}
+		}
+
+		for _, roomID := range leftRooms {
+			var members []MatrixRoomMember
+			s.syncDB().Where("room_id = ? AND user_id != ?", roomID, userID).Find(&members)
+
+			for _, m := range members {
+				if !currentRoomMemberSet[m.UserID] {
+					leftSet[m.UserID] = true
+				}
+			}
+		}
+	}
+
+	for _, evt := range memberEvents {
+		if evt.StateKey == nil {
+			continue
+		}
+
+		targetUser := *evt.StateKey
+		if targetUser == userID {
+			continue
+		}
+
+		membership, _ := evt.Content["membership"].(string)
+		switch membership {
+		case "join":
+			changedSet[targetUser] = true
+			delete(leftSet, targetUser)
+		case "leave", "ban": //nolint:goconst
+			var sharedCount int64
+			s.syncDB().Model(&MatrixRoomMember{}).
+				Where("user_id = ? AND membership = ? AND room_id IN ?",
+					targetUser, MembershipJoin, joinedRooms).
+				Count(&sharedCount)
+
+			if sharedCount == 0 {
+				leftSet[targetUser] = true
+				delete(changedSet, targetUser)
+			}
+		}
+	}
+
+	// Current peers. The caller adds the syncing user before looking for sessions.
+	var roomMembers []MatrixRoomMember
+	s.syncDB().Where("room_id IN ? AND membership = ? AND user_id != ?",
+		joinedRooms, MembershipJoin, userID).Find(&roomMembers)
+
+	for _, m := range roomMembers {
+		roomMemberSet[m.UserID] = true
+	}
 }
 
 func sharesAnyRoom(userID string, roomIDs []string) bool {

@@ -122,7 +122,7 @@ func (as *AdminService) GetUserInfo(userID string) (*UserInfo, error) {
 	// 查找用户资料
 	var profile MatrixAccountData
 
-	db.GetDB().Where("user_id = ? AND data_type = ? AND room_id IS NULL", userID, "m.profile").First(&profile)
+	db.GetDB().Where("user_id = ? AND data_type = ? AND (room_id IS NULL OR room_id = '')", userID, "m.profile").Order("id DESC").First(&profile)
 
 	info := &UserInfo{
 		UserID: userID,
@@ -185,27 +185,17 @@ func (as *AdminService) MakeUserAdmin(userID string, admin bool) error {
 	// 更新账户数据中的管理员标志
 	var accountData MatrixAccountData
 
-	err := db.GetDB().Where("user_id = ? AND data_type = ? AND room_id IS NULL", userID, "m.account_data").First(&accountData).Error
+	err := db.GetDB().Where("user_id = ? AND data_type = ? AND (room_id IS NULL OR room_id = '')", userID, "m.account_data").Order("id DESC").First(&accountData).Error
 
 	content := map[string]any{
 		"admin": admin,
 	}
-
-	if err != nil {
-		// 创建新的
-		accountData = MatrixAccountData{
-			UserID:   userID,
-			DataType: "m.account_data",
-			Content:  content,
-		}
-
-		return db.GetDB().Create(&accountData).Error
+	if err == nil && accountData.Content != nil {
+		content = accountData.Content
+		content["admin"] = admin
 	}
 
-	// 更新现有的
-	accountData.Content["admin"] = admin
-
-	return db.GetDB().Save(&accountData).Error
+	return upsertAccountData(db.GetDB(), userID, "m.account_data", nil, content)
 }
 
 // RoomInfo 房间信息.

@@ -184,7 +184,7 @@ func (ks *KeyStore) UploadDeviceKeys(userID, deviceID string, req *UploadKeysReq
 			return nil, fmt.Errorf("failed to save device keys: %w", err)
 		}
 
-		// 更新缓存
+		// Replace any cached copy so a later explicit /keys/query sees this upload.
 		ks.deviceKeys.Store(userID+":"+deviceID, req.DeviceKeys)
 
 		// Record device list change so it appears in device_lists.changed in sync
@@ -333,6 +333,25 @@ func (ks *KeyStore) QueryDeviceKeys(req *QueryKeysRequest) (*QueryKeysResponse, 
 	}
 
 	return resp, nil
+}
+
+// InvalidateDeviceKey drops a cached device key. Signature uploads update the
+// database without going through UploadDeviceKeys, and an explicit /keys/query
+// would otherwise keep serving the signatures from before that upload.
+func (ks *KeyStore) InvalidateDeviceKey(userID, deviceID string) {
+	if ks == nil || userID == "" || deviceID == "" {
+		return
+	}
+	ks.deviceKeys.Delete(userID + ":" + deviceID)
+}
+
+// activeKeyStore returns the process-wide store. Per-request stores would
+// each keep a private cache, so uploads and queries would not see the same entries.
+func activeKeyStore(hs *HomeServer) *KeyStore {
+	if hs != nil && hs.KeyStore != nil {
+		return hs.KeyStore
+	}
+	return NewKeyStore(hs)
 }
 
 // ClaimOneTimeKeys 认领一次性密钥.

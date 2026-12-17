@@ -240,9 +240,19 @@ func Models() []any {
 	}
 }
 
-// autoMigrate 自动迁移数据库.
+// autoMigrate creates homeserver tables from the GORM models.
+// Account-data duplicates are removed first: AutoMigrate then adds
+// uidx_matrix_account_data, which would fail startup if those rows existed.
+// Legacy NULL room ids are rewritten afterwards so the index covers global rows.
 func autoMigrate() error {
-	return db.GetDB().AutoMigrate(Models()...)
+	conn := db.GetDB()
+	if err := dedupeMatrixAccountData(conn); err != nil {
+		return err
+	}
+	if err := conn.AutoMigrate(Models()...); err != nil {
+		return err
+	}
+	return normalizeGlobalAccountDataRoomID(conn)
 }
 
 // GetHomeServer 获取 Homeserver 实例.
