@@ -46,8 +46,9 @@ type HomeServer struct {
 	privateKey            ed25519.PrivateKey  // 联邦签名密钥
 	publicKey             ed25519.PublicKey   // 联邦验证密钥
 	keyID                 string              // 密钥标识
+	roomAvatarScanGate    sync.Mutex
 	roomAvatarScanMu      sync.Mutex
-	roomAvatarScanID      uint64
+	roomAvatarScanRoom    string
 }
 
 // HSConfig Homeserver 配置.

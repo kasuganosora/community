@@ -11,8 +11,8 @@ import (
 
 // Cosmetic recovery is independent of message delivery: transient failures
 // recover even when nobody sends another private message. Startup backfill
-// runs on its own goroutine so a slow remote fetch cannot delay or stall the
-// periodic scan.
+// runs on its own goroutine. It shares the room cursor with the periodic
+// scan, and only one of those walks runs at a time.
 func (hs *HomeServer) startBridgeAvatarRetry(ctx context.Context) {
 	go hs.backfillGeneratedRoomAvatars(ctx)
 	go hs.runPeriodicBridgeAvatarRetry(ctx)

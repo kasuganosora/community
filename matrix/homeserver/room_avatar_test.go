@@ -16,10 +16,12 @@ import (
 	"time"
 
 	"github.com/kasuganosora/community/db"
+	"github.com/kasuganosora/community/log"
 	"github.com/kasuganosora/community/models"
 	"github.com/kasuganosora/community/storage"
 	gmsl "github.com/matrix-org/gomatrixserverlib"
 	"github.com/matrix-org/gomatrixserverlib/spec"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -570,7 +572,12 @@ func TestPairAvatarSkipsWhenNobodyCanSend(t *testing.T) {
 	content["avatar_url"] = "mxc://example.org/carol-face"
 	_, me = hs.Event.SendRoomEvent(created.RoomID, carol, string(EventTypeRoomMember), nil, content, &carol)
 	require.Nil(t, me)
-	require.NoError(t, hs.syncBridgeRoomAvatar(context.Background(), created.RoomID))
+	logs := captureRoomAvatarLogs(t)
+	err := hs.syncBridgeRoomAvatar(context.Background(), created.RoomID)
+	require.ErrorIs(t, err, errRoomAvatarNoSender)
+	require.Contains(t, logs.String(), created.RoomID)
+	require.Contains(t, logs.String(), "no eligible sender")
+	require.NotContains(t, logs.String(), "attempt already in progress")
 	var count int64
 	require.NoError(t, db.GetDB().Model(&MatrixRoomState{}).Where("room_id = ? AND event_type = ?", created.RoomID, "m.room.avatar").Count(&count).Error)
 	require.Zero(t, count)
@@ -759,9 +766,13 @@ func TestGeneratedRoomAvatarAttemptDoesNotOverlap(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	started := time.Now()
+	logs := captureRoomAvatarLogs(t)
 	err := hs.refreshOneGeneratedRoomAvatar(context.Background(), roomID)
 	require.ErrorIs(t, err, errRoomAvatarInFlight)
 	require.Less(t, time.Since(started), 200*time.Millisecond)
+	require.Contains(t, logs.String(), roomID)
+	require.Contains(t, logs.String(), "attempt already in progress")
+	require.NotContains(t, logs.String(), "no eligible sender")
 	release()
 	select {
 	case first := <-done:
@@ -771,9 +782,131 @@ func TestGeneratedRoomAvatarAttemptDoesNotOverlap(t *testing.T) {
 	}
 }
 
+// TestScanWritesTailPairsAfterLargeMemberPrefix keeps the rooms that need
+// avatars at the end of matrix_room_members, behind tens of thousands of
+// join and invite rows. Startup is already finished, and one later scan pass
+// still has to publish both tail rooms: a locally created v10 pair and a v12
+// pair whose remote creator lists the local user in additional_creators.
+func TestScanWritesTailPairsAfterLargeMemberPrefix(t *testing.T) {
+	hs := createTestHomeServer(t)
+	const prefixRows = 60000
+	insertMembershipPrefix(t, prefixRows)
+	var prefixed int64
+	require.NoError(t, db.GetDB().Model(&MatrixRoomMember{}).Count(&prefixed).Error)
+	require.GreaterOrEqual(t, prefixed, int64(prefixRows))
+	prefixMax := maxMemberID(t)
+
+	alice, bob := "@alice:test.local", "@bob:example.org"
+	v10, me := hs.Room.CreateRoom(alice, &CreateRoomRequest{Preset: "public_chat", RoomVersion: "10"})
+	require.Nil(t, me)
+	_, me = hs.Room.JoinRoom(bob, v10.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	setJoinedAvatar(t, hs, v10.RoomID, alice, "mxc://test.local/alice-face", "Alice")
+	setJoinedAvatar(t, hs, v10.RoomID, bob, "mxc://example.org/bob-face", "Bob")
+	var v10Room MatrixRoom
+	require.NoError(t, db.GetDB().First(&v10Room, "room_id = ?", v10.RoomID).Error)
+	require.Equal(t, "10", v10Room.RoomVersion)
+	require.Equal(t, alice, v10Room.Creator)
+	levels, err := hs.Room.getRoomPowerLevels(v10.RoomID)
+	require.NoError(t, err)
+	require.Equal(t, int64(100), hs.Room.getUserPowerLevel(levels, alice))
+
+	carol := "@carol:example.org"
+	v12 := importSignedV12Pair(t, hs, carol, alice, "mxc://example.org/carol-face")
+	var v12Room MatrixRoom
+	require.NoError(t, db.GetDB().First(&v12Room, "room_id = ?", v12).Error)
+	require.Equal(t, "12", v12Room.RoomVersion)
+	require.Equal(t, carol, v12Room.Creator)
+	v12Levels, err := hs.Room.getRoomPowerLevels(v12)
+	require.NoError(t, err)
+	require.Equal(t, gmsl.CreatorPowerLevel, hs.Room.getUserPowerLevel(v12Levels, alice))
+
+	// Reinsert the participants after the prefix. A repeated v12 create keeps
+	// the same room id, and its original membership rows would otherwise stay
+	// ahead of the prefix.
+	require.NoError(t, db.GetDB().Where("room_id IN ?", []string{v10.RoomID, v12}).Delete(&MatrixRoomMember{}).Error)
+	require.NoError(t, db.GetDB().Create(&[]MatrixRoomMember{
+		{RoomID: v10.RoomID, UserID: alice, Membership: MembershipJoin},
+		{RoomID: v10.RoomID, UserID: bob, Membership: MembershipJoin},
+		{RoomID: v12, UserID: carol, Membership: MembershipJoin},
+		{RoomID: v12, UserID: alice, Membership: MembershipJoin},
+	}).Error)
+	var earliestTail MatrixRoomMember
+	require.NoError(t, db.GetDB().Where("room_id IN ?", []string{v10.RoomID, v12}).Order("id").First(&earliestTail).Error)
+	require.Greater(t, earliestTail.ID, prefixMax)
+
+	stripGeneratedAvatar(t, v10.RoomID)
+	stripGeneratedAvatar(t, v12)
+	require.Zero(t, generatedAvatarCount(t, v10.RoomID))
+	require.Zero(t, generatedAvatarCount(t, v12))
+
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	hs.backfillGeneratedRoomAvatars(stopped)
+	require.Zero(t, generatedAvatarCount(t, v10.RoomID))
+	require.Zero(t, generatedAvatarCount(t, v12))
+
+	started := time.Now()
+	hs.refreshBridgeRoomAvatarBatch(context.Background(), 0)
+	require.Less(t, time.Since(started), 25*time.Second)
+	assertStoredGeneratedAvatar(t, v10.RoomID, "mxc://example.org/bob-face", alice)
+	assertStoredGeneratedAvatar(t, v12, "mxc://example.org/carol-face", alice)
+}
+
+func insertMembershipPrefix(t *testing.T, rows int) {
+	t.Helper()
+	const batchSize = 500
+	batch := make([]MatrixRoomMember, 0, batchSize)
+	flush := func() {
+		t.Helper()
+		if len(batch) == 0 {
+			return
+		}
+		require.NoError(t, db.GetDB().Session(&gorm.Session{SkipHooks: true}).CreateInBatches(batch, batchSize).Error)
+		batch = batch[:0]
+	}
+	for n := 0; n < rows; n++ {
+		membership := MembershipJoin
+		if n%47 == 0 {
+			membership = MembershipInvite
+		}
+		batch = append(batch, MatrixRoomMember{
+			RoomID:     fmt.Sprintf("!prefix-%d:test.local", n%8),
+			UserID:     fmt.Sprintf("@pad-%d:test.local", n),
+			Membership: membership,
+		})
+		if len(batch) == batchSize {
+			flush()
+		}
+	}
+	flush()
+	require.NoError(t, db.GetDB().Create(&MatrixRoomMember{
+		RoomID:     "!prefix-invite:test.local",
+		UserID:     "@guest:example.org",
+		Membership: MembershipInvite,
+	}).Error)
+	t.Cleanup(func() {
+		_ = db.GetDB().Where("room_id LIKE ?", "!prefix-%:test.local").Delete(&MatrixRoomMember{}).Error
+	})
+}
+
+func captureRoomAvatarLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	logger := log.GetLogObject()
+	var buf bytes.Buffer
+	previousOut := logger.Out
+	previousLevel := logger.GetLevel()
+	logger.SetOutput(&buf)
+	logger.SetLevel(logrus.InfoLevel)
+	t.Cleanup(func() {
+		logger.SetOutput(previousOut)
+		logger.SetLevel(previousLevel)
+	})
+	return &buf
+}
+
 func TestPeriodicScanBackfillsTailAfterStartupBackfillStops(t *testing.T) {
 	hs := createTestHomeServer(t)
-	before := maxMemberID(t)
 	for range 3 {
 		created, me := hs.Room.CreateRoom("@alice:test.local", &CreateRoomRequest{Preset: "private_chat"})
 		require.Nil(t, me)
@@ -791,8 +924,6 @@ func TestPeriodicScanBackfillsTailAfterStartupBackfillStops(t *testing.T) {
 	setMemberJoinStamp(t, second, "@carol:example.org", 40, 2, 0)
 	stripGeneratedAvatar(t, first)
 	stripGeneratedAvatar(t, second)
-	var tail MatrixRoomMember
-	require.NoError(t, db.GetDB().Where("room_id = ?", first).Order("id").First(&tail).Error)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -805,9 +936,7 @@ func TestPeriodicScanBackfillsTailAfterStartupBackfillStops(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { roomAvatarBeforeRoom = previous })
-	hs.roomAvatarScanID = before
 	hs.backfillGeneratedRoomAvatars(ctx)
-	require.Less(t, hs.roomAvatarScanID, tail.ID)
 	require.Zero(t, generatedAvatarCount(t, first))
 	require.Zero(t, generatedAvatarCount(t, second))
 
@@ -821,7 +950,6 @@ func TestPeriodicScanBackfillsTailAfterStartupBackfillStops(t *testing.T) {
 
 func TestRoomAvatarScanContinuesWhenBridgeMemberBudgetIsExhausted(t *testing.T) {
 	hs := createTestHomeServer(t)
-	before := maxMemberID(t)
 	roomID := createNativePair(t, hs, "@alice:test.local", "@bob:example.org")
 	setJoinedAvatar(t, hs, roomID, "@alice:test.local", "mxc://test.local/alice-face", "Alice")
 	setJoinedAvatar(t, hs, roomID, "@bob:example.org", "mxc://example.org/bob-face", "Bob")
@@ -832,7 +960,6 @@ func TestRoomAvatarScanContinuesWhenBridgeMemberBudgetIsExhausted(t *testing.T) 
 	previous := bridgeMemberRefreshBudget
 	bridgeMemberRefreshBudget = -time.Second
 	t.Cleanup(func() { bridgeMemberRefreshBudget = previous })
-	hs.roomAvatarScanID = before
 	hs.refreshBridgeRoomAvatarBatch(context.Background(), 0)
 	assertStoredGeneratedAvatar(t, roomID, "mxc://example.org/bob-face", "@alice:test.local")
 }
