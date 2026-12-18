@@ -11,14 +11,37 @@ import (
 
 	"github.com/kasuganosora/community/db"
 	"github.com/kasuganosora/community/defaultavatar"
+	"github.com/kasuganosora/community/log"
 	"gorm.io/gorm"
 )
 
 const bridgeGeneratedRoomAvatarKey = "org.community.generated_avatar"
 
+// roomAvatarBeforeRoom, when set, runs before a generated-avatar refresh.
+// Tests cancel the batch from here. Production leaves it nil.
+var roomAvatarBeforeRoom func(context.Context, string) error
+
+// bridgeMemberRefreshBudget bounds the bridged-profile half of a periodic pass.
+// The generated-avatar scan uses its own budget so this one cannot starve it.
+var (
+	bridgeMemberRefreshBudget     = 15 * time.Second
+	bridgeRoomScanBudget          = 15 * time.Second
+	generatedAvatarBackfillBudget = 2 * time.Second
+	generatedAvatarBackfillBatch  = 100
+	generatedAvatarScanBatch      = 20
+	roomAvatarAttemptBudget       = 8 * time.Second
+)
+
 // roomAvatarLocks serializes avatar maintenance for one room so a membership
 // hook and the periodic scan cannot upload two collages for the same inputs.
 var roomAvatarLocks sync.Map
+
+// roomAvatarInFlight is set for the whole lifetime of one refresh attempt,
+// including after the caller's deadline. A later pass must not queue another
+// attempt behind the same room lock.
+var roomAvatarInFlight sync.Map
+
+var errRoomAvatarInFlight = errors.New("generated room avatar attempt already in progress")
 
 type roomAvatarSubject struct {
 	userID    string
@@ -32,17 +55,22 @@ type roomAvatarSubject struct {
 }
 
 // syncBridgeRoomAvatar maintains m.room.avatar for every room that does not
-// have a manually chosen avatar. Two non-bridge participants use the avatar of
-// the earliest one to join. Three or more use a generated collage. Fewer than
-// two clears a previously generated avatar. The historical marker
-// org.community.generated_avatar, whose value is the MXC itself, still
-// identifies events written before fingerprints existed.
+// have a manually chosen avatar. Two non-bridge participants use one member's
+// avatar: when exactly one of them is a remote user, that remote avatar is
+// chosen regardless of join order. Otherwise the earliest join wins, with the
+// non-bridge room creator breaking a timestamp tie. Three or more use a
+// generated collage. Fewer than two clears a previously generated avatar. The
+// historical marker org.community.generated_avatar, whose value is the MXC
+// itself, still identifies events written before fingerprints existed.
 func (hs *HomeServer) syncBridgeRoomAvatar(ctx context.Context, roomID string) error {
 	if hs == nil || roomID == "" {
 		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	unlock := lockRoomAvatar(roomID)
 	defer unlock()
@@ -89,7 +117,7 @@ func (hs *HomeServer) syncBridgeRoomAvatar(ctx context.Context, roomID string) e
 		return err
 	}
 	if len(people) == 2 {
-		return hs.syncPairRoomAvatar(roomID, rows, current.Content, generated, subjects[0])
+		return hs.syncPairRoomAvatar(roomID, rows, current.Content, generated, hs.pairRoomAvatarSubject(subjects))
 	}
 	chosen := subjects
 	if len(chosen) > 9 {
@@ -515,6 +543,40 @@ func (hs *HomeServer) isLocalMatrixUser(userID string) bool {
 	return ok && hs != nil && hs.Config != nil && server == hs.Config.ServerName
 }
 
+// isRemoteRoomAvatarUser reports a counterpart from another Matrix server, or
+// an ActivityPub shadow account on this server (localpart suffix _ap). Bridge
+// control accounts are not counterparts; callers exclude them first.
+func (hs *HomeServer) isRemoteRoomAvatarUser(userID string) bool {
+	if isBridgeControlUser(userID) {
+		return false
+	}
+	localpart, server, ok := ParseMatrixUserID(userID)
+	if !ok || hs == nil || hs.Config == nil || server == "" {
+		return false
+	}
+	if server != hs.Config.ServerName {
+		return true
+	}
+	return strings.HasSuffix(localpart, "_ap")
+}
+
+// pairRoomAvatarSubject selects the remote member when the pair has exactly
+// one. Two local accounts, or two remote accounts, keep the join order already
+// applied to subjects.
+func (hs *HomeServer) pairRoomAvatarSubject(subjects []roomAvatarSubject) roomAvatarSubject {
+	if len(subjects) >= 2 {
+		leftRemote := hs.isRemoteRoomAvatarUser(subjects[0].userID)
+		rightRemote := hs.isRemoteRoomAvatarUser(subjects[1].userID)
+		if leftRemote != rightRemote && rightRemote {
+			return subjects[1]
+		}
+	}
+	if len(subjects) == 0 {
+		return roomAvatarSubject{}
+	}
+	return subjects[0]
+}
+
 func (hs *HomeServer) syncRoomAvatar(roomID string) {
 	if hs == nil || roomID == "" {
 		return
@@ -523,19 +585,35 @@ func (hs *HomeServer) syncRoomAvatar(roomID string) {
 }
 
 // Repair already-imported avatars too, independently of retrying downloads.
-// The same pass walks a cursor of ordinary memberships so historical
-// two-person and group rooms gain an avatar without a full-table scan.
+// The bridged-profile walk and the generated-avatar scan have separate time
+// budgets. A slow remote profile fetch cannot skip native rooms or the tail of
+// matrix_room_members.
 func (hs *HomeServer) refreshBridgeRoomAvatarBatch(ctx context.Context, after uint64) uint64 {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	if ctx.Err() != nil {
+		return after
+	}
+	memberCtx, cancelMember := context.WithTimeout(ctx, bridgeMemberRefreshBudget)
+	after = hs.refreshJoinedBridgeAvatars(memberCtx, after)
+	cancelMember()
+	if ctx.Err() != nil {
+		return after
+	}
+	scanCtx, cancelScan := context.WithTimeout(ctx, bridgeRoomScanBudget)
+	defer cancelScan()
+	hs.scanGeneratedRoomAvatars(scanCtx, generatedAvatarScanBatch)
+	return after
+}
+
+func (hs *HomeServer) refreshJoinedBridgeAvatars(ctx context.Context, after uint64) uint64 {
+	if hs == nil || hs.Config == nil || ctx.Err() != nil {
+		return after
+	}
 	pattern := "%!_ap:" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(hs.Config.ServerName)
 	var members []MatrixRoomMember
 	if err := db.GetDB().WithContext(ctx).Where("id > ? AND membership = ? AND user_id LIKE ? ESCAPE '!'", after, MembershipJoin, pattern).Order("id").Limit(10).Find(&members).Error; err != nil {
-		hs.scanGeneratedRoomAvatars(ctx, 20)
 		return after
 	}
 	if len(members) == 0 {
-		hs.scanGeneratedRoomAvatars(ctx, 20)
 		return 0
 	}
 	for _, member := range members {
@@ -558,16 +636,19 @@ func (hs *HomeServer) refreshBridgeRoomAvatarBatch(ctx context.Context, after ui
 				}
 			}
 		}
-		_ = hs.syncBridgeRoomAvatar(ctx, member.RoomID)
+		if err = hs.syncBridgeRoomAvatar(ctx, member.RoomID); err != nil {
+			log.Warn("generated room avatar sync failed for %s: %v", member.RoomID, err)
+		}
 	}
-	hs.scanGeneratedRoomAvatars(ctx, 20)
 	return after
 }
 
 // scanGeneratedRoomAvatars advances a per-server membership cursor. Each call
 // visits a small index range and refreshes distinct rooms once. The cursor
-// wraps after the last row so later profile changes are noticed without
-// restarting from a table-wide aggregation.
+// moves past a row only after that room was attempted, and it stays put when
+// the parent context is already cancelled so a timed-out backfill does not
+// skip the tail. The cursor wraps after the last row so later profile changes
+// are noticed without restarting from a table-wide aggregation.
 func (hs *HomeServer) scanGeneratedRoomAvatars(ctx context.Context, limit int) {
 	if hs == nil || limit < 1 || ctx.Err() != nil {
 		return
@@ -584,41 +665,99 @@ func (hs *HomeServer) scanGeneratedRoomAvatars(ctx context.Context, limit int) {
 	}
 	if len(rows) == 0 {
 		hs.roomAvatarScanMu.Lock()
-		hs.roomAvatarScanID = 0
+		if hs.roomAvatarScanID == cursor {
+			hs.roomAvatarScanID = 0
+		}
 		hs.roomAvatarScanMu.Unlock()
 		return
 	}
 	seen := map[string]struct{}{}
 	for _, row := range rows {
 		if ctx.Err() != nil {
-			break
+			return
 		}
-		cursor = row.ID
 		if row.RoomID == "" {
+			hs.advanceRoomAvatarScan(row.ID)
 			continue
 		}
 		if _, ok := seen[row.RoomID]; ok {
+			hs.advanceRoomAvatarScan(row.ID)
 			continue
 		}
 		seen[row.RoomID] = struct{}{}
-		_ = hs.syncBridgeRoomAvatar(ctx, row.RoomID)
+		if err = hs.refreshOneGeneratedRoomAvatar(ctx, row.RoomID); err != nil {
+			log.Warn("generated room avatar sync failed for %s: %v", row.RoomID, err)
+			if ctx.Err() != nil {
+				return
+			}
+		}
+		hs.advanceRoomAvatarScan(row.ID)
 	}
+}
+
+func (hs *HomeServer) advanceRoomAvatarScan(id uint64) {
 	hs.roomAvatarScanMu.Lock()
-	if cursor > hs.roomAvatarScanID {
-		hs.roomAvatarScanID = cursor
+	if id > hs.roomAvatarScanID {
+		hs.roomAvatarScanID = id
 	}
 	hs.roomAvatarScanMu.Unlock()
 }
 
+// refreshOneGeneratedRoomAvatar applies one room update. A slow remote fetch
+// cannot hold the scan: the attempt has its own deadline, and the parent
+// cancellation is observed before the cursor moves. Only one attempt for a
+// room runs at a time; a timed-out attempt keeps that reservation until it
+// finishes instead of stacking another waiter on the room lock.
+func (hs *HomeServer) refreshOneGeneratedRoomAvatar(ctx context.Context, roomID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if roomAvatarBeforeRoom != nil {
+		if err := roomAvatarBeforeRoom(ctx, roomID); err != nil {
+			return err
+		}
+	}
+	if _, loaded := roomAvatarInFlight.LoadOrStore(roomID, struct{}{}); loaded {
+		return errRoomAvatarInFlight
+	}
+	attempt, cancel := context.WithTimeout(ctx, roomAvatarAttemptBudget)
+	errCh := make(chan error, 1)
+	go func() {
+		defer roomAvatarInFlight.Delete(roomID)
+		defer cancel()
+		errCh <- hs.syncBridgeRoomAvatar(attempt, roomID)
+	}()
+	select {
+	case err := <-errCh:
+		return err
+	case <-attempt.Done():
+		select {
+		case err := <-errCh:
+			return err
+		default:
+			return attempt.Err()
+		}
+	}
+}
+
 // backfillGeneratedRoomAvatars walks membership ranges until the deadline.
 // It is idempotent: an unchanged fingerprint does not upload another image.
+// Cancellation is checked inside each batch, not only between batches.
 func (hs *HomeServer) backfillGeneratedRoomAvatars(ctx context.Context) {
-	deadline, cancel := context.WithTimeout(ctx, 2*time.Second)
+	if hs == nil || ctx.Err() != nil {
+		return
+	}
+	deadline, cancel := context.WithTimeout(ctx, generatedAvatarBackfillBudget)
 	defer cancel()
 	for deadline.Err() == nil {
+		hs.roomAvatarScanMu.Lock()
 		before := hs.roomAvatarScanID
-		hs.scanGeneratedRoomAvatars(deadline, 100)
-		if hs.roomAvatarScanID == before || hs.roomAvatarScanID == 0 {
+		hs.roomAvatarScanMu.Unlock()
+		hs.scanGeneratedRoomAvatars(deadline, generatedAvatarBackfillBatch)
+		hs.roomAvatarScanMu.Lock()
+		after := hs.roomAvatarScanID
+		hs.roomAvatarScanMu.Unlock()
+		if after == before || after == 0 {
 			return
 		}
 	}

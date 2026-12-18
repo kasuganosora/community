@@ -10,23 +10,30 @@ import (
 )
 
 // Cosmetic recovery is independent of message delivery: transient failures
-// recover even when nobody sends another private message.
+// recover even when nobody sends another private message. Startup backfill
+// runs on its own goroutine so a slow remote fetch cannot delay or stall the
+// periodic scan.
 func (hs *HomeServer) startBridgeAvatarRetry(ctx context.Context) {
-	go func() {
-		hs.backfillGeneratedRoomAvatars(ctx)
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-		var cursor, roomCursor uint64
-		for {
-			select {
-			case <-ctx.Done():
+	go hs.backfillGeneratedRoomAvatars(ctx)
+	go hs.runPeriodicBridgeAvatarRetry(ctx)
+}
+
+func (hs *HomeServer) runPeriodicBridgeAvatarRetry(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	var cursor, roomCursor uint64
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if ctx.Err() != nil {
 				return
-			case <-ticker.C:
-				cursor = hs.retryBridgeAvatarBatch(ctx, cursor)
-				roomCursor = hs.refreshBridgeRoomAvatarBatch(ctx, roomCursor)
 			}
+			cursor = hs.retryBridgeAvatarBatch(ctx, cursor)
+			roomCursor = hs.refreshBridgeRoomAvatarBatch(ctx, roomCursor)
 		}
-	}()
+	}
 }
 
 // Cursor pagination prevents an unreachable avatar from starving later rooms.
