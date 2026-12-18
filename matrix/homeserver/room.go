@@ -508,6 +508,7 @@ func (r *RoomService) CreateRoom(creatorID string, req *CreateRoomRequest) (*Cre
 	if err != nil {
 		return nil, ErrInternal
 	}
+	r.HS.syncRoomAvatar(roomID)
 
 	return &CreateRoomResponse{RoomID: roomID}, nil
 }
@@ -738,6 +739,7 @@ func (r *RoomService) JoinRoomContext(ctx context.Context, userID, roomIDOrAlias
 	}
 	if event.EventID != "" {
 		_ = syncMemberProfileColumns(db.GetDB().WithContext(ctx), roomID, userID, event.Content)
+		r.HS.syncRoomAvatar(roomID)
 	}
 	go r.HS.NotifyRoomEvent(roomID)
 	if event.EventID != "" && r.HS.Event != nil && (isBridgeDepartureRoom(roomID) || room.ConversationID != nil) {
@@ -761,7 +763,9 @@ func (r *RoomService) processRemoteStateEvent(stateMap map[string]any) {
 	if validateIncomingPDU(context.Background(), r.HS, p, true) != nil {
 		return
 	}
-	_ = db.GetDB().Transaction(func(tx *gorm.DB) error { return persistVerifiedPDU(tx, r.HS, p, true) })
+	if err := db.GetDB().Transaction(func(tx *gorm.DB) error { return persistVerifiedPDU(tx, r.HS, p, true) }); err == nil && p.Type() == string(EventTypeRoomMember) {
+		r.HS.syncRoomAvatar(p.RoomID().String())
+	}
 }
 
 // backfillFromRemote fetches message history from a remote server after joining.
@@ -933,6 +937,7 @@ func (r *RoomService) InviteUser(roomID, inviterID string, req *InviteUserReques
 	}); err != nil {
 		return ErrInternal
 	}
+	r.HS.syncRoomAvatar(roomID)
 
 	if r.HS.Event != nil && isBridgeDepartureRoom(roomID) {
 		var state MatrixRoomState
@@ -1552,6 +1557,7 @@ func (r *RoomService) persistMembershipDeparture(event *MatrixEvent) error {
 		// Room notifications target joined members; the departing user is no
 		// longer among them. Wake all of their devices after the commit too.
 		r.HS.NotifyUser(*event.StateKey)
+		r.HS.syncRoomAvatar(event.RoomID)
 	}
 	return err
 }

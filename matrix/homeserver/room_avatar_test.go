@@ -1,0 +1,594 @@
+package homeserver
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/png"
+	"strings"
+	"testing"
+
+	"github.com/kasuganosora/community/db"
+	"github.com/kasuganosora/community/models"
+	"github.com/kasuganosora/community/storage"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+func setMemberJoinStamp(t *testing.T, roomID, userID string, ts, depth int64, stream uint64) {
+	t.Helper()
+	result := db.GetDB().Model(&MatrixEvent{}).
+		Where("room_id = ? AND event_type = ? AND state_key = ?", roomID, EventTypeRoomMember, userID).
+		Updates(map[string]any{"origin_server_ts": ts, "depth": depth, "stream_position": stream})
+	require.NoError(t, result.Error)
+	require.NotZero(t, result.RowsAffected)
+}
+
+func setJoinedAvatar(t *testing.T, hs *HomeServer, roomID, userID, mxc, name string) {
+	t.Helper()
+	var state MatrixRoomState
+	require.NoError(t, db.GetDB().Where("room_id = ? AND event_type = ? AND state_key = ?", roomID, EventTypeRoomMember, userID).First(&state).Error)
+	content := map[string]any{}
+	for key, value := range state.Content {
+		content[key] = value
+	}
+	content["membership"] = "join"
+	content["avatar_url"] = mxc
+	if name != "" {
+		content["displayname"] = name
+	}
+	_, me := hs.Event.SendRoomEvent(roomID, userID, string(EventTypeRoomMember), nil, content, &userID)
+	require.Nil(t, me)
+}
+
+func roomAvatarState(t *testing.T, roomID string) MatrixRoomState {
+	t.Helper()
+	var state MatrixRoomState
+	require.NoError(t, db.GetDB().Where("room_id = ? AND event_type = ? AND state_key = ?", roomID, "m.room.avatar", "").First(&state).Error)
+	return state
+}
+
+func useAvatarStorage(t *testing.T) {
+	t.Helper()
+	restore := storage.SetDefault(&storage.LocalBackend{Root: t.TempDir()})
+	t.Cleanup(restore)
+}
+
+func storeTestAvatar(t *testing.T, hs *HomeServer, userID string, fill color.RGBA) string {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 30, 18))
+	draw.Draw(img, img.Bounds(), &image.Uniform{fill}, image.Point{}, draw.Src)
+	var buf bytes.Buffer
+	require.NoError(t, png.Encode(&buf, img))
+	sum := sha256.Sum256(buf.Bytes())
+	key := "matrix/local/test-avatars/" + hex.EncodeToString(sum[:8]) + ".png"
+	require.NoError(t, storage.Default().Put(context.Background(), key, bytes.NewReader(buf.Bytes()), int64(buf.Len()), "image/png"))
+	media := MatrixMedia{MediaID: generateMediaID(), ServerName: hs.Config.ServerName, UploaderID: userID, FilePath: key, FileName: "avatar.png", ContentType: "image/png", FileSize: int64(buf.Len())}
+	require.NoError(t, db.GetDB().Create(&media).Error)
+	return "mxc://" + hs.Config.ServerName + "/" + media.MediaID
+}
+
+func createBridgePair(t *testing.T, hs *HomeServer, kind string) string {
+	t.Helper()
+	alice, bob := "@alice:test.local", "@bob:test.local"
+	var creator, roomID string
+	if kind == "apchat" {
+		creator = "@_ap_bridge_chat_pair:test.local"
+		roomID = "!apchat_pair:test.local"
+	} else {
+		hash := strings.Repeat("ab", 32)
+		creator = "@_ap_bridge_" + hash + ":test.local"
+		roomID = "!apdm_" + hash + ":test.local"
+	}
+	created, me := hs.Room.CreateRoom(creator, &CreateRoomRequest{
+		bridgeRoomID: roomID,
+		Preset:       "private_chat",
+		Invite:       []string{alice, bob},
+		PowerLevelContentOverride: &PowerLevelContent{
+			Users:        map[string]int64{creator: 100},
+			StateDefault: 100,
+			Invite:       100,
+			Kick:         100,
+			Ban:          100,
+			Redact:       100,
+		},
+	})
+	require.Nil(t, me)
+	_, me = hs.Room.JoinRoom(alice, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	_, me = hs.Room.JoinRoom(bob, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	return created.RoomID
+}
+
+func assertGeneratedAvatar(t *testing.T, hs *HomeServer, roomID, wantURL, wantSender string) {
+	t.Helper()
+	require.NoError(t, hs.syncBridgeRoomAvatar(context.Background(), roomID))
+	state := roomAvatarState(t, roomID)
+	require.Equal(t, wantURL, state.Content["url"])
+	require.Equal(t, wantURL, state.Content[bridgeGeneratedRoomAvatarKey])
+	require.NotEmpty(t, state.Content[roomAvatarFingerprintKey])
+	var event MatrixEvent
+	require.NoError(t, db.GetDB().Where("event_id = ?", state.EventID).First(&event).Error)
+	require.Equal(t, wantSender, event.Sender)
+}
+
+func TestGroupAvatarLayoutsAndDimensions(t *testing.T) {
+	cases := []struct {
+		count int
+		rows  []int
+	}{
+		{3, []int{1, 2}},
+		{4, []int{2, 2}},
+		{5, []int{2, 3}},
+		{6, []int{3, 3}},
+		{7, []int{1, 3, 3}},
+		{8, []int{2, 3, 3}},
+		{9, []int{3, 3, 3}},
+		{12, []int{3, 3, 3}},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%d", tc.count), func(t *testing.T) {
+			shown := tc.count
+			if shown > 9 {
+				shown = 9
+			}
+			rects := groupAvatarPlacements(tc.count)
+			require.Len(t, rects, shown)
+			size := rects[0].Dx()
+			require.Equal(t, size, rects[0].Dy())
+			minY, maxY := rects[0].Min.Y, rects[0].Max.Y
+			for _, rect := range rects {
+				require.Equal(t, size, rect.Dx())
+				require.Equal(t, size, rect.Dy())
+				require.GreaterOrEqual(t, rect.Min.X, groupAvatarPad)
+				require.GreaterOrEqual(t, rect.Min.Y, groupAvatarPad)
+				require.LessOrEqual(t, rect.Max.X, groupAvatarCanvas-groupAvatarPad)
+				require.LessOrEqual(t, rect.Max.Y, groupAvatarCanvas-groupAvatarPad)
+				if rect.Min.Y < minY {
+					minY = rect.Min.Y
+				}
+				if rect.Max.Y > maxY {
+					maxY = rect.Max.Y
+				}
+			}
+			require.Equal(t, minY, groupAvatarCanvas-maxY, "rows are centered vertically")
+			rows := map[int][]image.Rectangle{}
+			order := []int{}
+			for _, rect := range rects {
+				if _, ok := rows[rect.Min.Y]; !ok {
+					order = append(order, rect.Min.Y)
+				}
+				rows[rect.Min.Y] = append(rows[rect.Min.Y], rect)
+			}
+			require.Len(t, order, len(tc.rows))
+			for i, y := range order {
+				row := rows[y]
+				require.Len(t, row, tc.rows[i])
+				left := row[0].Min.X
+				right := groupAvatarCanvas - row[len(row)-1].Max.X
+				delta := left - right
+				if delta < 0 {
+					delta = -delta
+				}
+				require.LessOrEqual(t, delta, 1, "short rows are centered")
+				for j := 1; j < len(row); j++ {
+					require.Equal(t, groupAvatarGap, row[j].Min.X-row[j-1].Max.X)
+					require.True(t, row[j-1].Intersect(row[j]).Empty())
+				}
+			}
+			colors := []color.RGBA{
+				{R: 0x10, A: 0xFF}, {R: 0x20, A: 0xFF}, {R: 0x30, A: 0xFF},
+				{R: 0x40, A: 0xFF}, {R: 0x50, A: 0xFF}, {R: 0x60, A: 0xFF},
+				{R: 0x70, A: 0xFF}, {R: 0x80, A: 0xFF}, {R: 0x90, A: 0xFF},
+				{R: 0xA0, A: 0xFF}, {R: 0xB0, A: 0xFF}, {R: 0xC0, A: 0xFF},
+			}
+			tiles := make([]collageTile, tc.count)
+			for i := range tiles {
+				src := image.NewRGBA(image.Rect(0, 0, 12, 20))
+				draw.Draw(src, src.Bounds(), &image.Uniform{colors[i]}, image.Point{}, draw.Src)
+				tiles[i] = collageTile{image: src, userID: string(rune('a' + i)), initial: "X"}
+			}
+			rendered := renderGroupAvatarCollage(tiles)
+			require.Equal(t, image.Rect(0, 0, groupAvatarCanvas, groupAvatarCanvas), rendered.Bounds())
+			require.Equal(t, groupAvatarBackground, rendered.RGBAAt(0, 0))
+			for i, rect := range rects {
+				got := rendered.RGBAAt((rect.Min.X+rect.Max.X)/2, (rect.Min.Y+rect.Max.Y)/2)
+				require.Equal(t, colors[i], got)
+			}
+			if tc.count > 9 {
+				extra := colors[9]
+				for y := 0; y < groupAvatarCanvas; y++ {
+					for x := 0; x < groupAvatarCanvas; x++ {
+						require.NotEqual(t, extra, rendered.RGBAAt(x, y))
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestGroupAvatarFallbackTile(t *testing.T) {
+	solid := func(c color.RGBA) image.Image {
+		img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+		draw.Draw(img, img.Bounds(), &image.Uniform{c}, image.Point{}, draw.Src)
+		return img
+	}
+	red := color.RGBA{R: 0xE0, A: 0xFF}
+	blue := color.RGBA{B: 0xE0, A: 0xFF}
+	tiles := []collageTile{
+		{image: solid(red), userID: "@ada:example.org", initial: "A"},
+		{userID: "@bea:example.org", initial: "B"},
+		{image: solid(blue), userID: "@cam:example.org", initial: "C"},
+	}
+	rendered := renderGroupAvatarCollage(tiles)
+	rects := groupAvatarPlacements(3)
+	require.Equal(t, red, rendered.RGBAAt((rects[0].Min.X+rects[0].Max.X)/2, (rects[0].Min.Y+rects[0].Max.Y)/2))
+	white, filled := 0, 0
+	tileColor := groupAvatarTileColor(tiles[1].userID)
+	for y := rects[1].Min.Y; y < rects[1].Max.Y; y++ {
+		for x := rects[1].Min.X; x < rects[1].Max.X; x++ {
+			pixel := rendered.RGBAAt(x, y)
+			switch pixel {
+			case color.RGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}:
+				white++
+			case tileColor:
+				filled++
+			}
+		}
+	}
+	require.Greater(t, white, 0, "missing avatar still draws an initial")
+	require.Greater(t, filled, 0)
+	require.Equal(t, blue, rendered.RGBAAt((rects[2].Min.X+rects[2].Max.X)/2, (rects[2].Min.Y+rects[2].Max.Y)/2))
+}
+
+func TestLocalBridgePairUsesFirstJoinedMember(t *testing.T) {
+	for _, kind := range []string{"apchat", "apdm"} {
+		t.Run(kind, func(t *testing.T) {
+			hs, _ := directBridgeDB(t)
+			roomID := createBridgePair(t, hs, kind)
+			require.True(t, strings.HasPrefix(roomID, "!"+kind+"_"))
+			alice, bob := "@alice:test.local", "@bob:test.local"
+			setMemberJoinStamp(t, roomID, bob, 10, 1, 0)
+			setMemberJoinStamp(t, roomID, alice, 20, 5, 5)
+			setJoinedAvatar(t, hs, roomID, bob, "mxc://test.local/bob-face", "Bob")
+			setJoinedAvatar(t, hs, roomID, alice, "mxc://test.local/alice-face", "Alice")
+			var room MatrixRoom
+			require.NoError(t, db.GetDB().First(&room, "room_id = ?", roomID).Error)
+			assertGeneratedAvatar(t, hs, roomID, "mxc://test.local/bob-face", room.Creator)
+			require.True(t, isBridgeControlUser(room.Creator))
+		})
+	}
+}
+
+func TestNativePairAvatarUsesFirstJoinedMember(t *testing.T) {
+	hs := createTestHomeServer(t)
+	alice, bob := "@alice:test.local", "@bob:test.local"
+	created, me := hs.Room.CreateRoom(alice, &CreateRoomRequest{Preset: "private_chat", Invite: []string{bob}})
+	require.Nil(t, me)
+	require.False(t, strings.HasPrefix(created.RoomID, "!ap"))
+	_, me = hs.Room.JoinRoom(bob, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	setMemberJoinStamp(t, created.RoomID, alice, 10, 1, 0)
+	setMemberJoinStamp(t, created.RoomID, bob, 20, 1, 0)
+	setJoinedAvatar(t, hs, created.RoomID, alice, "mxc://test.local/alice-face", "Alice")
+	setJoinedAvatar(t, hs, created.RoomID, bob, "mxc://test.local/bob-face", "Bob")
+	assertGeneratedAvatar(t, hs, created.RoomID, "mxc://test.local/alice-face", alice)
+}
+
+func TestNativePairRemoteCreatorUsesLocalSender(t *testing.T) {
+	hs := createTestHomeServer(t)
+	carol, alice := "@carol:example.org", "@alice:test.local"
+	created, me := hs.Room.CreateRoom(carol, &CreateRoomRequest{
+		Preset: "private_chat",
+		Invite: []string{alice},
+		PowerLevelContentOverride: &PowerLevelContent{
+			Users:        map[string]int64{carol: 100, alice: 100},
+			StateDefault: 50,
+		},
+	})
+	require.Nil(t, me)
+	// JoinRoom federates when the stored creator is remote. The room already
+	// exists locally, so the join itself is local once the column is local.
+	require.NoError(t, db.GetDB().Model(&MatrixRoom{}).Where("room_id = ?", created.RoomID).Update("creator", alice).Error)
+	_, me = hs.Room.JoinRoom(alice, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	require.NoError(t, db.GetDB().Model(&MatrixRoom{}).Where("room_id = ?", created.RoomID).Update("creator", carol).Error)
+	setMemberJoinStamp(t, created.RoomID, carol, 10, 1, 0)
+	setMemberJoinStamp(t, created.RoomID, alice, 30, 1, 0)
+	setJoinedAvatar(t, hs, created.RoomID, alice, "mxc://test.local/alice-face", "Alice")
+	var member MatrixRoomState
+	require.NoError(t, db.GetDB().Where("room_id = ? AND event_type = ? AND state_key = ?", created.RoomID, EventTypeRoomMember, carol).First(&member).Error)
+	content := map[string]any{}
+	for key, value := range member.Content {
+		content[key] = value
+	}
+	content["membership"] = "join"
+	content["avatar_url"] = "mxc://example.org/carol-face"
+	content["displayname"] = "Carol"
+	_, me = hs.Event.SendRoomEvent(created.RoomID, carol, string(EventTypeRoomMember), nil, content, &carol)
+	require.Nil(t, me)
+	assertGeneratedAvatar(t, hs, created.RoomID, "mxc://example.org/carol-face", alice)
+}
+
+func TestV12AdditionalCreatorSendsPairAvatar(t *testing.T) {
+	hs := createTestHomeServer(t)
+	useAvatarStorage(t)
+	alice, bob, carol := "@alice:test.local", "@bob:test.local", "@carol:example.org"
+	created, me := hs.Room.CreateRoom(alice, &CreateRoomRequest{
+		Preset:          "public_chat",
+		RoomVersion:     "12",
+		CreationContent: map[string]any{"additional_creators": []string{bob}},
+	})
+	require.Nil(t, me)
+	_, me = hs.Room.JoinRoom(bob, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	_, me = hs.Room.JoinRoom(carol, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	setMemberJoinStamp(t, created.RoomID, carol, 10, 1, 0)
+	setMemberJoinStamp(t, created.RoomID, bob, 20, 1, 0)
+	setMemberJoinStamp(t, created.RoomID, alice, 30, 1, 0)
+	setJoinedAvatar(t, hs, created.RoomID, bob, "mxc://test.local/bob-face", "Bob")
+	var member MatrixRoomState
+	require.NoError(t, db.GetDB().Where("room_id = ? AND event_type = ? AND state_key = ?", created.RoomID, EventTypeRoomMember, carol).First(&member).Error)
+	content := map[string]any{}
+	for key, value := range member.Content {
+		content[key] = value
+	}
+	content["membership"] = "join"
+	content["avatar_url"] = "mxc://example.org/carol-face"
+	_, me = hs.Event.SendRoomEvent(created.RoomID, carol, string(EventTypeRoomMember), nil, content, &carol)
+	require.Nil(t, me)
+	require.Nil(t, hs.Room.LeaveRoom(alice, created.RoomID, &LeaveRoomRequest{}))
+	assertGeneratedAvatar(t, hs, created.RoomID, "mxc://example.org/carol-face", bob)
+}
+
+func TestEqualJoinTimestampPrefersRoomCreator(t *testing.T) {
+	hs := createTestHomeServer(t)
+	alice, bob := "@alice:test.local", "@bob:test.local"
+	created, me := hs.Room.CreateRoom(alice, &CreateRoomRequest{Preset: "private_chat", Invite: []string{bob}})
+	require.Nil(t, me)
+	_, me = hs.Room.JoinRoom(bob, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	// Bob's event sorts first by depth and stream. The shared timestamp must
+	// still select Alice because she created the room.
+	setMemberJoinStamp(t, created.RoomID, bob, 5000, 1, 0)
+	setMemberJoinStamp(t, created.RoomID, alice, 5000, 100, 50)
+	setJoinedAvatar(t, hs, created.RoomID, alice, "mxc://test.local/alice-face", "Alice")
+	setJoinedAvatar(t, hs, created.RoomID, bob, "mxc://test.local/bob-face", "Bob")
+	assertGeneratedAvatar(t, hs, created.RoomID, "mxc://test.local/alice-face", alice)
+}
+
+func TestManualPairAvatarIsNotOverwritten(t *testing.T) {
+	hs := createTestHomeServer(t)
+	alice, bob := "@alice:test.local", "@bob:test.local"
+	created, me := hs.Room.CreateRoom(alice, &CreateRoomRequest{Preset: "private_chat", Invite: []string{bob}})
+	require.Nil(t, me)
+	_, me = hs.Room.JoinRoom(bob, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	setJoinedAvatar(t, hs, created.RoomID, alice, "mxc://test.local/alice-face", "Alice")
+	setJoinedAvatar(t, hs, created.RoomID, bob, "mxc://test.local/bob-face", "Bob")
+	require.NoError(t, hs.syncBridgeRoomAvatar(context.Background(), created.RoomID))
+	key := ""
+	sent, me := hs.Event.SendRoomEvent(created.RoomID, alice, "m.room.avatar", nil, map[string]any{"url": "mxc://test.local/manual"}, &key)
+	require.Nil(t, me)
+	setJoinedAvatar(t, hs, created.RoomID, alice, "mxc://test.local/alice-new", "Alice")
+	require.NoError(t, hs.syncBridgeRoomAvatar(context.Background(), created.RoomID))
+	state := roomAvatarState(t, created.RoomID)
+	require.Equal(t, "mxc://test.local/manual", state.Content["url"])
+	require.Equal(t, sent.EventID, state.EventID)
+	_, generated := roomAvatarDisposition(state.Content)
+	require.False(t, generated)
+}
+
+func TestSlidingSyncRequiredStateIncludesGeneratedAvatar(t *testing.T) {
+	hs := slidingHS(t)
+	alice, bob := "@alice:test.local", "@bob:test.local"
+	created, me := hs.Room.CreateRoom(alice, &CreateRoomRequest{Preset: "private_chat", Invite: []string{bob}})
+	require.Nil(t, me)
+	_, me = hs.Room.JoinRoom(bob, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	setMemberJoinStamp(t, created.RoomID, alice, 10, 1, 0)
+	setMemberJoinStamp(t, created.RoomID, bob, 20, 1, 0)
+	setJoinedAvatar(t, hs, created.RoomID, alice, "mxc://test.local/alice-face", "Alice")
+	setJoinedAvatar(t, hs, created.RoomID, bob, "mxc://test.local/bob-face", "Bob")
+	require.NoError(t, hs.syncBridgeRoomAvatar(context.Background(), created.RoomID))
+	code, resp := slidingPost(t, alice, "DEV", "conn_id=main&timeout=0", slidingListBody(1, []any{[]any{"m.room.avatar", ""}}, nil))
+	require.Equal(t, 200, code)
+	room := roomObject(t, resp, created.RoomID)
+	raw, _ := room["required_state"].([]any)
+	require.NotEmpty(t, raw)
+	event := raw[0].(map[string]any)
+	require.Equal(t, "m.room.avatar", event["type"])
+	require.Equal(t, "", event["state_key"])
+	content := event["content"].(map[string]any)
+	require.Equal(t, "mxc://test.local/alice-face", content["url"])
+	require.Equal(t, "mxc://test.local/alice-face", content[bridgeGeneratedRoomAvatarKey])
+}
+
+func TestGroupAvatarFingerprintIsIdempotent(t *testing.T) {
+	hs := createTestHomeServer(t)
+	useAvatarStorage(t)
+	alice := "@alice:test.local"
+	var before int64
+	require.NoError(t, db.GetDB().Model(&MatrixMedia{}).Count(&before).Error)
+	created, me := hs.Room.CreateRoom(alice, &CreateRoomRequest{Preset: "public_chat", Invite: []string{"@bob:test.local", "@carol:test.local"}})
+	require.Nil(t, me)
+	for _, user := range []string{"@bob:test.local", "@carol:test.local"} {
+		_, me = hs.Room.JoinRoom(user, created.RoomID, &JoinRoomRequest{})
+		require.Nil(t, me)
+	}
+	require.NoError(t, hs.syncBridgeRoomAvatar(context.Background(), created.RoomID))
+	state := roomAvatarState(t, created.RoomID)
+	require.NotEmpty(t, state.Content[roomAvatarFingerprintKey])
+	require.Equal(t, state.Content["url"], state.Content[bridgeGeneratedRoomAvatarKey])
+	var media MatrixMedia
+	require.NoError(t, db.GetDB().Order("id DESC").First(&media).Error)
+	reader, err := openMatrixFile(media.FilePath)
+	require.NoError(t, err)
+	decoded, err := png.Decode(reader)
+	reader.Close()
+	require.NoError(t, err)
+	require.Equal(t, image.Rect(0, 0, groupAvatarCanvas, groupAvatarCanvas), decoded.Bounds())
+	var after int64
+	require.NoError(t, db.GetDB().Model(&MatrixMedia{}).Count(&after).Error)
+	require.Equal(t, before+1, after)
+	var events int64
+	require.NoError(t, db.GetDB().Model(&MatrixEvent{}).Where("room_id = ? AND event_type = ?", created.RoomID, "m.room.avatar").Count(&events).Error)
+	require.NoError(t, hs.syncBridgeRoomAvatar(context.Background(), created.RoomID))
+	var again, eventsAgain int64
+	require.NoError(t, db.GetDB().Model(&MatrixMedia{}).Count(&again).Error)
+	require.NoError(t, db.GetDB().Model(&MatrixEvent{}).Where("room_id = ? AND event_type = ?", created.RoomID, "m.room.avatar").Count(&eventsAgain).Error)
+	require.Equal(t, after, again)
+	require.Equal(t, events, eventsAgain)
+}
+
+func TestGroupAvatarManualIsNotOverwritten(t *testing.T) {
+	hs := createTestHomeServer(t)
+	useAvatarStorage(t)
+	alice := "@alice:test.local"
+	created, me := hs.Room.CreateRoom(alice, &CreateRoomRequest{Preset: "public_chat", Invite: []string{"@bob:test.local", "@carol:test.local"}})
+	require.Nil(t, me)
+	for _, user := range []string{"@bob:test.local", "@carol:test.local"} {
+		_, me = hs.Room.JoinRoom(user, created.RoomID, &JoinRoomRequest{})
+		require.Nil(t, me)
+	}
+	key := ""
+	sent, me := hs.Event.SendRoomEvent(created.RoomID, alice, "m.room.avatar", nil, map[string]any{"url": "mxc://test.local/manual-group"}, &key)
+	require.Nil(t, me)
+	require.NoError(t, hs.syncBridgeRoomAvatar(context.Background(), created.RoomID))
+	state := roomAvatarState(t, created.RoomID)
+	require.Equal(t, sent.EventID, state.EventID)
+	require.Equal(t, "mxc://test.local/manual-group", state.Content["url"])
+	require.Empty(t, state.Content[bridgeGeneratedRoomAvatarKey])
+}
+
+func TestGroupAvatarSurvivesMissingImage(t *testing.T) {
+	hs := createTestHomeServer(t)
+	useAvatarStorage(t)
+	alice, bob, carol := "@alice:test.local", "@bob:test.local", "@carol:test.local"
+	created, me := hs.Room.CreateRoom(alice, &CreateRoomRequest{Preset: "public_chat"})
+	require.Nil(t, me)
+	_, me = hs.Room.JoinRoom(bob, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	_, me = hs.Room.JoinRoom(carol, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	setMemberJoinStamp(t, created.RoomID, alice, 10, 1, 0)
+	setMemberJoinStamp(t, created.RoomID, bob, 20, 1, 0)
+	setMemberJoinStamp(t, created.RoomID, carol, 30, 1, 0)
+	red := color.RGBA{R: 0xC0, A: 0xFF}
+	blue := color.RGBA{B: 0xC0, A: 0xFF}
+	setJoinedAvatar(t, hs, created.RoomID, alice, "mxc://test.local/does-not-exist", "Alice")
+	setJoinedAvatar(t, hs, created.RoomID, bob, storeTestAvatar(t, hs, bob, red), "Bob")
+	setJoinedAvatar(t, hs, created.RoomID, carol, storeTestAvatar(t, hs, carol, blue), "Carol")
+	require.NoError(t, hs.syncBridgeRoomAvatar(context.Background(), created.RoomID))
+	state := roomAvatarState(t, created.RoomID)
+	require.NotEmpty(t, state.Content[roomAvatarFingerprintKey])
+	var media MatrixMedia
+	require.NoError(t, db.GetDB().Where("file_name = ?", "room-avatar.png").Order("id DESC").First(&media).Error)
+	reader, err := openMatrixFile(media.FilePath)
+	require.NoError(t, err)
+	decoded, err := png.Decode(reader)
+	reader.Close()
+	require.NoError(t, err)
+	rects := groupAvatarPlacements(3)
+	white := 0
+	tile := groupAvatarTileColor(alice)
+	bounds := decoded.Bounds()
+	for y := rects[0].Min.Y; y < rects[0].Max.Y; y++ {
+		for x := rects[0].Min.X; x < rects[0].Max.X; x++ {
+			pixel := color.RGBAModel.Convert(decoded.At(x, y)).(color.RGBA)
+			if pixel == (color.RGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}) || pixel == tile {
+				white++
+			}
+		}
+	}
+	require.Greater(t, white, 0)
+	center := func(rect image.Rectangle) color.RGBA {
+		return color.RGBAModel.Convert(decoded.At(bounds.Min.X+(rect.Min.X+rect.Max.X)/2, bounds.Min.Y+(rect.Min.Y+rect.Max.Y)/2)).(color.RGBA)
+	}
+	require.Equal(t, red, center(rects[1]))
+	require.Equal(t, blue, center(rects[2]))
+}
+
+func TestGeneratedAvatarClearsBelowTwoMembers(t *testing.T) {
+	hs := createTestHomeServer(t)
+	useAvatarStorage(t)
+	alice, bob, carol := "@alice:test.local", "@bob:test.local", "@carol:test.local"
+	created, me := hs.Room.CreateRoom(alice, &CreateRoomRequest{Preset: "public_chat", Invite: []string{bob, carol}})
+	require.Nil(t, me)
+	_, me = hs.Room.JoinRoom(bob, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	_, me = hs.Room.JoinRoom(carol, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	setJoinedAvatar(t, hs, created.RoomID, alice, "mxc://test.local/alice-face", "Alice")
+	require.NoError(t, hs.syncBridgeRoomAvatar(context.Background(), created.RoomID))
+	require.NotEmpty(t, roomAvatarState(t, created.RoomID).Content[roomAvatarFingerprintKey])
+	require.Nil(t, hs.Room.KickUser(created.RoomID, alice, &KickUserRequest{UserID: carol}))
+	require.NoError(t, hs.syncBridgeRoomAvatar(context.Background(), created.RoomID))
+	pair := roomAvatarState(t, created.RoomID)
+	require.Equal(t, "mxc://test.local/alice-face", pair.Content["url"])
+	require.Nil(t, hs.Room.KickUser(created.RoomID, alice, &KickUserRequest{UserID: bob}))
+	require.NoError(t, hs.syncBridgeRoomAvatar(context.Background(), created.RoomID))
+	cleared := roomAvatarState(t, created.RoomID)
+	require.Empty(t, cleared.Content["url"])
+	require.Empty(t, cleared.Content[bridgeGeneratedRoomAvatarKey])
+}
+
+func TestPairAvatarSkipsWhenNobodyCanSend(t *testing.T) {
+	hs := createTestHomeServer(t)
+	carol, alice := "@carol:example.org", "@alice:test.local"
+	created, me := hs.Room.CreateRoom(carol, &CreateRoomRequest{
+		Preset: "private_chat",
+		Invite: []string{alice},
+		PowerLevelContentOverride: &PowerLevelContent{
+			Users:        map[string]int64{carol: 100},
+			StateDefault: 100,
+		},
+	})
+	require.Nil(t, me)
+	require.NoError(t, db.GetDB().Model(&MatrixRoom{}).Where("room_id = ?", created.RoomID).Update("creator", alice).Error)
+	_, me = hs.Room.JoinRoom(alice, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	require.NoError(t, db.GetDB().Model(&MatrixRoom{}).Where("room_id = ?", created.RoomID).Update("creator", carol).Error)
+	var member MatrixRoomState
+	require.NoError(t, db.GetDB().Where("room_id = ? AND event_type = ? AND state_key = ?", created.RoomID, EventTypeRoomMember, carol).First(&member).Error)
+	content := map[string]any{}
+	for key, value := range member.Content {
+		content[key] = value
+	}
+	content["membership"] = "join"
+	content["avatar_url"] = "mxc://example.org/carol-face"
+	_, me = hs.Event.SendRoomEvent(created.RoomID, carol, string(EventTypeRoomMember), nil, content, &carol)
+	require.Nil(t, me)
+	require.NoError(t, hs.syncBridgeRoomAvatar(context.Background(), created.RoomID))
+	var count int64
+	require.NoError(t, db.GetDB().Model(&MatrixRoomState{}).Where("room_id = ? AND event_type = ?", created.RoomID, "m.room.avatar").Count(&count).Error)
+	require.Zero(t, count)
+}
+
+func TestRealLocalDirectRoomUsesFirstJoinedMember(t *testing.T) {
+	hs, conn := directBridgeDB(t)
+	status := models.Status{Id: 910, AccountId: 2, Visibility: models.StatusVisibilityDirect}
+	require.NoError(t, conn.Session(&gorm.Session{SkipHooks: true}).Omit("Content").Create(&status).Error)
+	require.NoError(t, conn.Create(&models.StatusContent{StatusId: 910, Content: "<p>hello</p>"}).Error)
+	require.NoError(t, conn.Create(&models.StatusToAccount{StatusId: 910, AccountId: 3}).Error)
+	require.NoError(t, models.QueueMatrixDirectMessage(conn, &status))
+	require.NoError(t, hs.ProcessDirectMessage(context.Background(), 910))
+	var delivery models.MatrixDMDelivery
+	require.NoError(t, conn.First(&delivery, "status_id = ?", 910).Error)
+	require.True(t, strings.HasPrefix(delivery.RoomID, "!apdm_"))
+	alice, bob := "@alice:test.local", "@bob:test.local"
+	setMemberJoinStamp(t, delivery.RoomID, bob, 10, 1, 0)
+	setMemberJoinStamp(t, delivery.RoomID, alice, 20, 2, 0)
+	setJoinedAvatar(t, hs, delivery.RoomID, bob, "mxc://test.local/bob-face", "Bob")
+	setJoinedAvatar(t, hs, delivery.RoomID, alice, "mxc://test.local/alice-face", "Alice")
+	var room MatrixRoom
+	require.NoError(t, conn.First(&room, "room_id = ?", delivery.RoomID).Error)
+	assertGeneratedAvatar(t, hs, delivery.RoomID, "mxc://test.local/bob-face", room.Creator)
+}

@@ -43,6 +43,7 @@ func setupTestDB(t *testing.T) *gorm.DB {
 		&MatrixReceipt{},
 		&MatrixRoomAlias{},
 		&PushRule{},
+		&MatrixMedia{},
 	)
 	if err != nil {
 		t.Fatalf("failed to migrate: %v", err)

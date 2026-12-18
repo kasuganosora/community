@@ -276,6 +276,9 @@ func (e *EventService) sendRoomEvent(roomID, sender, eventType string, txnID *st
 	if err != nil {
 		return nil, ErrInternal
 	}
+	if event.EventType == EventTypeRoomMember {
+		e.HS.syncRoomAvatar(roomID)
+	}
 
 	// 存储事件关系
 	if e.HS.Relations != nil {

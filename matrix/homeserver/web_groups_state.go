@@ -87,6 +87,9 @@ func webGroupPersistState(ctx context.Context, hs *HomeServer, roomID, user, kin
 		}
 		return nil, ErrInternal
 	}
+	if kind == "m.room.member" {
+		hs.syncRoomAvatar(roomID)
+	}
 	go hs.NotifyRoomEvent(roomID)
 	return event, nil
 }
