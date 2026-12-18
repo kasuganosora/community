@@ -24,11 +24,12 @@ var roomAvatarBeforeRoom func(context.Context, string) error
 // bridgeMemberRefreshBudget bounds the bridged-profile half of a periodic pass.
 // The generated-avatar scan uses its own budget so this one cannot starve it.
 var (
-	bridgeMemberRefreshBudget     = 15 * time.Second
-	bridgeRoomScanBudget          = 15 * time.Second
-	generatedAvatarBackfillBudget = 2 * time.Second
-	generatedAvatarBackfillBatch  = 100
-	generatedAvatarScanBatch      = 20
+	bridgeMemberRefreshBudget = 15 * time.Second
+	bridgeRoomScanBudget      = 15 * time.Second
+	// One startup pass walks distinct rooms and should finish within a few
+	// minutes. The periodic scan continues the same cursor if it does not.
+	generatedAvatarBackfillBudget = 3 * time.Minute
+	generatedAvatarRoomPage       = 100
 	roomAvatarAttemptBudget       = 8 * time.Second
 )
 
@@ -42,6 +43,10 @@ var roomAvatarLocks sync.Map
 var roomAvatarInFlight sync.Map
 
 var errRoomAvatarInFlight = errors.New("generated room avatar attempt already in progress")
+
+// errRoomAvatarNoSender means the room has no joined local user who may publish
+// m.room.avatar. The scan records the skip and moves on.
+var errRoomAvatarNoSender = errors.New("no eligible sender")
 
 type roomAvatarSubject struct {
 	userID    string
@@ -132,7 +137,7 @@ func (hs *HomeServer) syncBridgeRoomAvatar(ctx context.Context, roomID string) e
 	}
 	sender := hs.roomAvatarSender(&room, rows)
 	if sender == "" {
-		return nil
+		return roomAvatarNoSender(roomID)
 	}
 	tiles := make([]collageTile, len(chosen))
 	for i, subject := range chosen {
@@ -196,7 +201,7 @@ func (hs *HomeServer) sendGeneratedRoomAvatar(roomID string, members []MatrixRoo
 	}
 	sender := hs.roomAvatarSender(&room, members)
 	if sender == "" {
-		return nil
+		return roomAvatarNoSender(roomID)
 	}
 	key := ""
 	if _, me := hs.Event.SendRoomEvent(roomID, sender, "m.room.avatar", nil, content, &key); me != nil {
@@ -600,7 +605,7 @@ func (hs *HomeServer) refreshBridgeRoomAvatarBatch(ctx context.Context, after ui
 	}
 	scanCtx, cancelScan := context.WithTimeout(ctx, bridgeRoomScanBudget)
 	defer cancelScan()
-	hs.scanGeneratedRoomAvatars(scanCtx, generatedAvatarScanBatch)
+	hs.scanGeneratedRoomAvatars(scanCtx)
 	return after
 }
 
@@ -637,70 +642,71 @@ func (hs *HomeServer) refreshJoinedBridgeAvatars(ctx context.Context, after uint
 			}
 		}
 		if err = hs.syncBridgeRoomAvatar(ctx, member.RoomID); err != nil {
-			log.Warn("generated room avatar sync failed for %s: %v", member.RoomID, err)
+			logGeneratedRoomAvatarErr(member.RoomID, err)
 		}
 	}
 	return after
 }
 
-// scanGeneratedRoomAvatars advances a per-server membership cursor. Each call
-// visits a small index range and refreshes distinct rooms once. The cursor
-// moves past a row only after that room was attempted, and it stays put when
-// the parent context is already cancelled so a timed-out backfill does not
-// skip the tail. The cursor wraps after the last row so later profile changes
-// are noticed without restarting from a table-wide aggregation.
-func (hs *HomeServer) scanGeneratedRoomAvatars(ctx context.Context, limit int) {
-	if hs == nil || limit < 1 || ctx.Err() != nil {
+// scanGeneratedRoomAvatars walks distinct rooms that still have a join or
+// invite. Paging membership rows left rooms at the end of that table
+// unvisited for hours, because one room contributes many rows and each pass
+// only stepped a few of them. The cursor is the last room id attempted. It
+// stays put when the parent context is already cancelled, and it wraps after
+// the last room so later profile changes are noticed.
+func (hs *HomeServer) scanGeneratedRoomAvatars(ctx context.Context) {
+	if hs == nil || ctx.Err() != nil {
 		return
 	}
-	hs.roomAvatarScanMu.Lock()
-	cursor := hs.roomAvatarScanID
-	hs.roomAvatarScanMu.Unlock()
-	var rows []MatrixRoomMember
-	err := db.GetDB().WithContext(ctx).Select("id", "room_id").
-		Where("id > ? AND membership IN ?", cursor, []MembershipState{MembershipJoin, MembershipInvite}).
-		Order("id").Limit(limit).Find(&rows).Error
-	if err != nil || ctx.Err() != nil {
+	if !hs.roomAvatarScanGate.TryLock() {
 		return
 	}
-	if len(rows) == 0 {
+	defer hs.roomAvatarScanGate.Unlock()
+	for ctx.Err() == nil {
 		hs.roomAvatarScanMu.Lock()
-		if hs.roomAvatarScanID == cursor {
-			hs.roomAvatarScanID = 0
-		}
+		cursor := hs.roomAvatarScanRoom
 		hs.roomAvatarScanMu.Unlock()
-		return
-	}
-	seen := map[string]struct{}{}
-	for _, row := range rows {
-		if ctx.Err() != nil {
+		var roomIDs []string
+		err := db.GetDB().WithContext(ctx).Model(&MatrixRoomMember{}).
+			Where("room_id > ? AND membership IN ?", cursor, []MembershipState{MembershipJoin, MembershipInvite}).
+			Group("room_id").
+			Order("room_id").
+			Limit(generatedAvatarRoomPage).
+			Pluck("room_id", &roomIDs).Error
+		if err != nil || ctx.Err() != nil {
 			return
 		}
-		if row.RoomID == "" {
-			hs.advanceRoomAvatarScan(row.ID)
-			continue
+		if len(roomIDs) == 0 {
+			hs.roomAvatarScanMu.Lock()
+			if hs.roomAvatarScanRoom == cursor {
+				hs.roomAvatarScanRoom = ""
+			}
+			hs.roomAvatarScanMu.Unlock()
+			return
 		}
-		if _, ok := seen[row.RoomID]; ok {
-			hs.advanceRoomAvatarScan(row.ID)
-			continue
-		}
-		seen[row.RoomID] = struct{}{}
-		if err = hs.refreshOneGeneratedRoomAvatar(ctx, row.RoomID); err != nil {
-			log.Warn("generated room avatar sync failed for %s: %v", row.RoomID, err)
+		advanced := false
+		for _, roomID := range roomIDs {
 			if ctx.Err() != nil {
 				return
 			}
+			if roomID == "" {
+				continue
+			}
+			if err = hs.refreshOneGeneratedRoomAvatar(ctx, roomID); err != nil {
+				logGeneratedRoomAvatarErr(roomID, err)
+				if ctx.Err() != nil {
+					return
+				}
+			}
+			hs.roomAvatarScanMu.Lock()
+			hs.roomAvatarScanRoom = roomID
+			hs.roomAvatarScanMu.Unlock()
+			advanced = true
 		}
-		hs.advanceRoomAvatarScan(row.ID)
+		if !advanced {
+			return
+		}
 	}
-}
-
-func (hs *HomeServer) advanceRoomAvatarScan(id uint64) {
-	hs.roomAvatarScanMu.Lock()
-	if id > hs.roomAvatarScanID {
-		hs.roomAvatarScanID = id
-	}
-	hs.roomAvatarScanMu.Unlock()
 }
 
 // refreshOneGeneratedRoomAvatar applies one room update. A slow remote fetch
@@ -718,6 +724,7 @@ func (hs *HomeServer) refreshOneGeneratedRoomAvatar(ctx context.Context, roomID 
 		}
 	}
 	if _, loaded := roomAvatarInFlight.LoadOrStore(roomID, struct{}{}); loaded {
+		log.Warn("generated room avatar skipped for %s: attempt already in progress", roomID)
 		return errRoomAvatarInFlight
 	}
 	attempt, cancel := context.WithTimeout(ctx, roomAvatarAttemptBudget)
@@ -740,25 +747,27 @@ func (hs *HomeServer) refreshOneGeneratedRoomAvatar(ctx context.Context, roomID 
 	}
 }
 
-// backfillGeneratedRoomAvatars walks membership ranges until the deadline.
-// It is idempotent: an unchanged fingerprint does not upload another image.
-// Cancellation is checked inside each batch, not only between batches.
+// backfillGeneratedRoomAvatars walks distinct rooms until the deadline or one
+// full pass completes. An unchanged fingerprint does not upload another image.
+// The budget is long enough for that pass to finish shortly after startup;
+// the periodic scan keeps the same cursor when the budget runs out first.
 func (hs *HomeServer) backfillGeneratedRoomAvatars(ctx context.Context) {
 	if hs == nil || ctx.Err() != nil {
 		return
 	}
 	deadline, cancel := context.WithTimeout(ctx, generatedAvatarBackfillBudget)
 	defer cancel()
-	for deadline.Err() == nil {
-		hs.roomAvatarScanMu.Lock()
-		before := hs.roomAvatarScanID
-		hs.roomAvatarScanMu.Unlock()
-		hs.scanGeneratedRoomAvatars(deadline, generatedAvatarBackfillBatch)
-		hs.roomAvatarScanMu.Lock()
-		after := hs.roomAvatarScanID
-		hs.roomAvatarScanMu.Unlock()
-		if after == before || after == 0 {
-			return
-		}
+	hs.scanGeneratedRoomAvatars(deadline)
+}
+
+func roomAvatarNoSender(roomID string) error {
+	log.Warn("generated room avatar skipped for %s: no eligible sender", roomID)
+	return errRoomAvatarNoSender
+}
+
+func logGeneratedRoomAvatarErr(roomID string, err error) {
+	if err == nil || errors.Is(err, errRoomAvatarNoSender) || errors.Is(err, errRoomAvatarInFlight) {
+		return
 	}
+	log.Warn("generated room avatar sync failed for %s: %v", roomID, err)
 }
