@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
@@ -17,6 +18,8 @@ import (
 	"github.com/kasuganosora/community/db"
 	"github.com/kasuganosora/community/models"
 	"github.com/kasuganosora/community/storage"
+	gmsl "github.com/matrix-org/gomatrixserverlib"
+	"github.com/matrix-org/gomatrixserverlib/spec"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -617,26 +620,155 @@ func TestNativePairPrefersRemoteMemberWhenLocalJoinedFirst(t *testing.T) {
 func TestV12AdditionalCreatorWritesRemoteStateAvatar(t *testing.T) {
 	hs := createTestHomeServer(t)
 	carol, alice := "@carol:example.org", "@alice:test.local"
-	created, me := hs.Room.CreateRoom(carol, &CreateRoomRequest{
-		Preset:          "private_chat",
-		RoomVersion:     "12",
-		Invite:          []string{alice},
-		CreationContent: map[string]any{"additional_creators": []string{alice}},
-	})
-	require.Nil(t, me)
-	require.NoError(t, db.GetDB().Model(&MatrixRoom{}).Where("room_id = ?", created.RoomID).Update("creator", alice).Error)
-	_, me = hs.Room.JoinRoom(alice, created.RoomID, &JoinRoomRequest{})
-	require.Nil(t, me)
-	require.NoError(t, db.GetDB().Model(&MatrixRoom{}).Where("room_id = ?", created.RoomID).Update("creator", carol).Error)
-	setJoinedAvatar(t, hs, created.RoomID, alice, "mxc://test.local/alice-face", "Alice")
-	setJoinedAvatar(t, hs, created.RoomID, carol, "mxc://example.org/carol-face", "Carol")
-	clearMemberAvatarColumn(t, created.RoomID, carol)
+	roomID := importSignedV12Pair(t, hs, carol, alice, "mxc://example.org/carol-face")
+	clearMemberAvatarColumn(t, roomID, carol)
 	var member MatrixRoomState
-	require.NoError(t, db.GetDB().Where("room_id = ? AND event_type = ? AND state_key = ?", created.RoomID, EventTypeRoomMember, carol).First(&member).Error)
+	require.NoError(t, db.GetDB().Where("room_id = ? AND event_type = ? AND state_key = ?", roomID, EventTypeRoomMember, carol).First(&member).Error)
 	require.Equal(t, "mxc://example.org/carol-face", member.Content["avatar_url"])
-	setMemberJoinStamp(t, created.RoomID, alice, 10, 1, 0)
-	setMemberJoinStamp(t, created.RoomID, carol, 40, 9, 9)
-	assertGeneratedAvatar(t, hs, created.RoomID, "mxc://example.org/carol-face", alice)
+	var memberEvent MatrixEvent
+	require.NoError(t, db.GetDB().Where("event_id = ?", member.EventID).First(&memberEvent).Error)
+	require.NotEmpty(t, memberEvent.FederationJSON)
+	_, err := parseAndValidatePDU("12", []byte(memberEvent.FederationJSON))
+	require.NoError(t, err)
+	setMemberJoinStamp(t, roomID, alice, 10, 1, 0)
+	setMemberJoinStamp(t, roomID, carol, 40, 9, 9)
+	stripGeneratedAvatar(t, roomID)
+	assertGeneratedAvatar(t, hs, roomID, "mxc://example.org/carol-face", alice)
+	state := roomAvatarState(t, roomID)
+	var avatar MatrixEvent
+	require.NoError(t, db.GetDB().Where("event_id = ?", state.EventID).First(&avatar).Error)
+	require.NotEmpty(t, avatar.FederationJSON)
+	pdu, err := parseAndValidatePDU("12", []byte(avatar.FederationJSON))
+	require.NoError(t, err)
+	require.Equal(t, avatar.EventID, pdu.EventID())
+	require.Equal(t, "m.room.avatar", pdu.Type())
+	require.NoError(t, validateIncomingPDU(context.Background(), hs, pdu, false))
+	require.NoError(t, validateIncomingPDU(context.Background(), hs, pdu, true))
+}
+
+// importSignedV12Pair stores a room whose create, power, and membership events
+// are signed federation PDUs. The remote creator lists the local user in
+// additional_creators. The local join is signed by this server.
+func importSignedV12Pair(t *testing.T, hs *HomeServer, remoteUser, localUser, remoteAvatar string) string {
+	t.Helper()
+	remote := minimalHS("example.org")
+	GetKeyCache().Set(remote.Config.ServerName, remote.keyID, remote.publicKey, time.Now().Add(time.Hour))
+	version, err := gmsl.GetRoomVersion("12")
+	require.NoError(t, err)
+	var state []gmsl.PDU
+	roomID := ""
+	add := func(sender, kind string, key *string, content map[string]any, signer *HomeServer) gmsl.PDU {
+		t.Helper()
+		builder := version.NewEventBuilder()
+		builder.RoomID = roomID
+		builder.SenderID = sender
+		builder.Type = kind
+		builder.StateKey = key
+		builder.Depth = int64(len(state) + 1)
+		if len(state) > 0 {
+			builder.PrevEvents = []string{state[len(state)-1].EventID()}
+		}
+		require.NoError(t, builder.SetContent(content))
+		auth, authErr := gmsl.NewAuthEvents(state)
+		require.NoError(t, authErr)
+		require.NoError(t, builder.AddAuthEvents(auth))
+		pdu, buildErr := builder.Build(time.UnixMilli(int64(len(state)+1)*1000), spec.ServerName(signer.Config.ServerName), gmsl.KeyID(signer.keyID), signer.privateKey)
+		require.NoError(t, buildErr)
+		require.NoError(t, gmsl.Allowed(pdu, auth, matrixUserIDForSender))
+		return pdu
+	}
+	create := add(remoteUser, "m.room.create", new(""), map[string]any{
+		"room_version":        "12",
+		"additional_creators": []string{localUser},
+	}, remote)
+	roomID = create.RoomID().String()
+	require.NotContains(t, roomID, ":")
+	state = append(state, create)
+	state = append(state, add(remoteUser, "m.room.member", new(remoteUser), map[string]any{
+		"membership": "join", "displayname": "Carol", "avatar_url": remoteAvatar,
+	}, remote))
+	state = append(state, add(remoteUser, "m.room.power_levels", new(""), map[string]any{
+		"users": map[string]any{}, "users_default": 0, "events": map[string]any{}, "events_default": 0,
+		"state_default": 50, "ban": 50, "kick": 50, "redact": 50, "invite": 0,
+	}, remote))
+	state = append(state, add(remoteUser, "m.room.join_rules", new(""), map[string]any{"join_rule": "public"}, remote))
+	join := add(localUser, "m.room.member", new(localUser), map[string]any{"membership": "join", "displayname": "Alice"}, hs)
+	raw := make([]any, 0, len(state))
+	for _, pdu := range state {
+		wire, wireErr := wirePDU(pdu)
+		require.NoError(t, wireErr)
+		raw = append(raw, wire)
+	}
+	require.NoError(t, hs.Room.processFederationJoinResponse(roomID, localUser, map[string]any{
+		"_verified_room_version": "12",
+		"_local_join":            json.RawMessage(join.JSON()),
+		"state":                  raw,
+		"auth_chain":             raw,
+	}))
+	for _, pdu := range append(state, join) {
+		var stored MatrixEvent
+		require.NoError(t, db.GetDB().Where("event_id = ?", pdu.EventID()).First(&stored).Error)
+		require.NotEmpty(t, stored.FederationJSON)
+		parsed, parseErr := parseAndValidatePDU("12", []byte(stored.FederationJSON))
+		require.NoError(t, parseErr)
+		require.Equal(t, pdu.EventID(), parsed.EventID())
+	}
+	return roomID
+}
+
+func TestGeneratedRoomAvatarAttemptDoesNotOverlap(t *testing.T) {
+	hs := createTestHomeServer(t)
+	roomID := "!avatar-inflight:test.local"
+	unlock := lockRoomAvatar(roomID)
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			unlock()
+		}
+	}
+	previousBudget := roomAvatarAttemptBudget
+	roomAvatarAttemptBudget = 20 * time.Millisecond
+	t.Cleanup(func() {
+		roomAvatarAttemptBudget = previousBudget
+		release()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if _, ok := roomAvatarInFlight.Load(roomID); !ok {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("in-flight avatar attempt for %s did not finish", roomID)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	})
+	done := make(chan error, 1)
+	go func() {
+		done <- hs.refreshOneGeneratedRoomAvatar(context.Background(), roomID)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		if _, ok := roomAvatarInFlight.Load(roomID); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("avatar attempt did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	started := time.Now()
+	err := hs.refreshOneGeneratedRoomAvatar(context.Background(), roomID)
+	require.ErrorIs(t, err, errRoomAvatarInFlight)
+	require.Less(t, time.Since(started), 200*time.Millisecond)
+	release()
+	select {
+	case first := <-done:
+		require.Error(t, first)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed-out avatar attempt did not return")
+	}
 }
 
 func TestPeriodicScanBackfillsTailAfterStartupBackfillStops(t *testing.T) {

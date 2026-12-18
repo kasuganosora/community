@@ -36,6 +36,13 @@ var (
 // hook and the periodic scan cannot upload two collages for the same inputs.
 var roomAvatarLocks sync.Map
 
+// roomAvatarInFlight is set for the whole lifetime of one refresh attempt,
+// including after the caller's deadline. A later pass must not queue another
+// attempt behind the same room lock.
+var roomAvatarInFlight sync.Map
+
+var errRoomAvatarInFlight = errors.New("generated room avatar attempt already in progress")
+
 type roomAvatarSubject struct {
 	userID    string
 	avatarURL string
@@ -698,7 +705,9 @@ func (hs *HomeServer) advanceRoomAvatarScan(id uint64) {
 
 // refreshOneGeneratedRoomAvatar applies one room update. A slow remote fetch
 // cannot hold the scan: the attempt has its own deadline, and the parent
-// cancellation is observed before the cursor moves.
+// cancellation is observed before the cursor moves. Only one attempt for a
+// room runs at a time; a timed-out attempt keeps that reservation until it
+// finishes instead of stacking another waiter on the room lock.
 func (hs *HomeServer) refreshOneGeneratedRoomAvatar(ctx context.Context, roomID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -708,10 +717,14 @@ func (hs *HomeServer) refreshOneGeneratedRoomAvatar(ctx context.Context, roomID 
 			return err
 		}
 	}
+	if _, loaded := roomAvatarInFlight.LoadOrStore(roomID, struct{}{}); loaded {
+		return errRoomAvatarInFlight
+	}
 	attempt, cancel := context.WithTimeout(ctx, roomAvatarAttemptBudget)
-	defer cancel()
 	errCh := make(chan error, 1)
 	go func() {
+		defer roomAvatarInFlight.Delete(roomID)
+		defer cancel()
 		errCh <- hs.syncBridgeRoomAvatar(attempt, roomID)
 	}()
 	select {
