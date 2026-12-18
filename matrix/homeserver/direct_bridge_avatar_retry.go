@@ -13,6 +13,7 @@ import (
 // recover even when nobody sends another private message.
 func (hs *HomeServer) startBridgeAvatarRetry(ctx context.Context) {
 	go func() {
+		hs.backfillGeneratedRoomAvatars(ctx)
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		var cursor, roomCursor uint64

@@ -65,9 +65,9 @@ func (hs *HomeServer) syncBridgeProfile(ctx, avatarBudget context.Context, roomI
 	if state.Content["membership"] != "join" {
 		return nil
 	}
-	if account.Domain != nil {
-		defer func() { _ = hs.syncBridgeRoomAvatar(ctx, roomID) }()
-	}
+	// Local and remote profile edits both change the face a direct or group
+	// room should display. Membership changes are handled separately.
+	defer func() { _ = hs.syncBridgeRoomAvatar(ctx, roomID) }()
 	display := account.DisplayName
 	if display == "" {
 		display = account.Username

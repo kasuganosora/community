@@ -3,114 +3,539 @@ package homeserver
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"github.com/kasuganosora/community/db"
 	"github.com/kasuganosora/community/defaultavatar"
-	"github.com/kasuganosora/community/models"
 	"gorm.io/gorm"
 )
 
 const bridgeGeneratedRoomAvatarKey = "org.community.generated_avatar"
 
-// A bridged one-to-one chat represents its remote participant. Reuse that
-// participant's published MXC, avoiding another network fetch or media copy.
+// roomAvatarLocks serializes avatar maintenance for one room so a membership
+// hook and the periodic scan cannot upload two collages for the same inputs.
+var roomAvatarLocks sync.Map
+
+type roomAvatarSubject struct {
+	userID    string
+	avatarURL string
+	initial   string
+	joined    bool
+	ts        int64
+	stream    uint64
+	depth     int64
+	eventID   string
+}
+
+// syncBridgeRoomAvatar maintains m.room.avatar for every room that does not
+// have a manually chosen avatar. Two non-bridge participants use the avatar of
+// the earliest one to join. Three or more use a generated collage. Fewer than
+// two clears a previously generated avatar. The historical marker
+// org.community.generated_avatar, whose value is the MXC itself, still
+// identifies events written before fingerprints existed.
 func (hs *HomeServer) syncBridgeRoomAvatar(ctx context.Context, roomID string) error {
+	if hs == nil || roomID == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	unlock := lockRoomAvatar(roomID)
+	defer unlock()
 	conn := db.GetDB().WithContext(ctx)
 	var room MatrixRoom
 	if err := conn.First(&room, "room_id = ?", roomID).Error; err != nil {
 		return err
 	}
-	var conv BridgeConversation
-	err := conn.First(&conv, "room_id = ?", roomID).Error
-	if err == nil {
-		if conv.Controller != room.Creator || conv.State != "active" {
-			return nil
-		}
-	} else if errors.Is(err, gorm.ErrRecordNotFound) {
-		suffix := ":" + hs.Config.ServerName
-		hash := strings.TrimSuffix(strings.TrimPrefix(roomID, "!apdm_"), suffix)
-		if !strings.HasPrefix(roomID, "!apdm_") || len(hash) != 64 || room.Creator != "@_ap_bridge_"+hash+suffix {
-			return nil
-		}
-		var count int64
-		if err := conn.Model(&models.MatrixDMDelivery{}).Where("room_id = ? AND state = ?", roomID, "delivered").Limit(1).Count(&count).Error; err != nil {
-			return err
-		}
-		if count == 0 {
-			return nil
-		}
-	} else {
+	var rows []MatrixRoomMember
+	if err := conn.Where("room_id = ? AND membership IN ?", roomID, []MembershipState{MembershipJoin, MembershipInvite}).Find(&rows).Error; err != nil {
 		return err
 	}
-	var current MatrixRoomState
-	err = conn.Where("room_id = ? AND event_type = ? AND state_key = ?", roomID, "m.room.avatar", "").First(&current).Error
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	people := make([]MatrixRoomMember, 0, len(rows))
+	for _, member := range rows {
+		if isBridgeControlUser(member.UserID) {
+			continue
+		}
+		people = append(people, member)
+	}
+	current, err := loadRoomAvatarState(conn, roomID)
+	if err != nil {
 		return err
 	}
-	currentURL, _ := current.Content["url"].(string)
-	generated, _ := current.Content[bridgeGeneratedRoomAvatarKey].(string)
-	var members []MatrixRoomMember
-	if err := conn.Where("room_id = ? AND user_id <> ? AND membership IN ?", roomID, room.Creator, []MembershipState{MembershipJoin, MembershipInvite}).Limit(3).Find(&members).Error; err != nil {
-		return err
-	}
-	desired := ""
-	if len(members) == 2 {
-		remoteCount := 0
-		for _, member := range members {
-			account, err := hs.resolveBridgeAccount(conn, member.UserID)
-			if err != nil {
-				return nil
-			}
-			if account == nil {
-				continue
-			}
-			remoteCount++
-			desired = hs.defaultBridgeAvatar(*account)
-			var profile MatrixRoomState
-			if err := conn.Where("room_id = ? AND event_type = ? AND state_key = ?", roomID, EventTypeRoomMember, member.UserID).First(&profile).Error; err != nil {
-				return err
-			}
-			if avatar, ok := profile.Content["avatar_url"].(string); ok && validBridgeMXC(avatar) {
-				desired = avatar
-			}
-		}
-		if remoteCount != 1 {
-			desired = ""
-		}
-	}
-	if desired == "" {
-		// A group must not keep displaying one person's automatically chosen face.
-		// A subsequently chosen group avatar remains a group setting.
-		if generated == "" || currentURL != generated {
-			return nil
-		}
-	} else if currentURL == desired && generated == desired {
+	manual, generated := roomAvatarDisposition(current.Content)
+	if manual {
 		return nil
 	}
-	content := map[string]any{}
-	if desired != "" {
-		content["url"] = desired
-		content[bridgeGeneratedRoomAvatarKey] = desired
+	if len(people) < 2 {
+		if !generated {
+			return nil
+		}
+		return hs.sendGeneratedRoomAvatar(roomID, rows, map[string]any{"url": ""})
+	}
+	creator := roomCreateActor(conn, &room)
+	ordered, err := orderRoomAvatarMembers(ctx, conn, roomID, people, creator)
+	if err != nil {
+		return err
+	}
+	if len(ordered) < 2 {
+		return nil
+	}
+	subjects, err := hs.resolveRoomAvatarSubjects(ctx, conn, roomID, ordered)
+	if err != nil {
+		return err
+	}
+	if len(people) == 2 {
+		return hs.syncPairRoomAvatar(roomID, rows, current.Content, generated, subjects[0])
+	}
+	chosen := subjects
+	if len(chosen) > 9 {
+		chosen = chosen[:9]
+	}
+	fingerprint := roomAvatarFingerprint(groupAvatarLayoutVersion, chosen)
+	if generated && roomAvatarFingerprintOf(current.Content) == fingerprint {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	sender := hs.roomAvatarSender(&room, rows)
+	if sender == "" {
+		return nil
+	}
+	tiles := make([]collageTile, len(chosen))
+	for i, subject := range chosen {
+		tiles[i] = collageTile{initial: subject.initial, userID: subject.userID}
+		if subject.avatarURL == "" {
+			continue
+		}
+		img, err := hs.loadCollageImage(ctx, subject.avatarURL)
+		if err != nil {
+			continue
+		}
+		tiles[i].image = img
+	}
+	encoded, err := encodeCollagePNG(renderGroupAvatarCollage(tiles))
+	if err != nil {
+		return err
+	}
+	mxc, err := hs.storeGeneratedRoomAvatar(ctx, sender, encoded)
+	if err != nil {
+		return err
+	}
+	if generated && avatarURLOf(current.Content) == mxc && roomAvatarFingerprintOf(current.Content) == fingerprint {
+		return nil
+	}
+	return hs.sendGeneratedRoomAvatar(roomID, rows, map[string]any{
+		"url":                        mxc,
+		bridgeGeneratedRoomAvatarKey: mxc,
+		roomAvatarFingerprintKey:     fingerprint,
+	})
+}
+
+func (hs *HomeServer) syncPairRoomAvatar(roomID string, members []MatrixRoomMember, current map[string]any, generated bool, subject roomAvatarSubject) error {
+	desired := subject.avatarURL
+	fingerprint := roomAvatarFingerprint(pairAvatarLayoutVersion, []roomAvatarSubject{subject})
+	if desired == "" {
+		if !generated {
+			return nil
+		}
+		return hs.sendGeneratedRoomAvatar(roomID, members, map[string]any{"url": ""})
+	}
+	if generated && avatarURLOf(current) == desired {
+		have := roomAvatarFingerprintOf(current)
+		if have == "" || have == fingerprint {
+			return nil
+		}
+	}
+	return hs.sendGeneratedRoomAvatar(roomID, members, map[string]any{
+		"url":                        desired,
+		bridgeGeneratedRoomAvatarKey: desired,
+		roomAvatarFingerprintKey:     fingerprint,
+	})
+}
+
+func (hs *HomeServer) sendGeneratedRoomAvatar(roomID string, members []MatrixRoomMember, content map[string]any) error {
+	if hs.Room == nil || hs.Event == nil {
+		return nil
+	}
+	var room MatrixRoom
+	if err := db.GetDB().First(&room, "room_id = ?", roomID).Error; err != nil {
+		return err
+	}
+	sender := hs.roomAvatarSender(&room, members)
+	if sender == "" {
+		return nil
 	}
 	key := ""
-	if _, me := hs.Event.SendRoomEvent(roomID, room.Creator, "m.room.avatar", nil, content, &key); me != nil {
+	if _, me := hs.Event.SendRoomEvent(roomID, sender, "m.room.avatar", nil, content, &key); me != nil {
 		return errors.New(me.Error)
 	}
 	return nil
 }
 
+func lockRoomAvatar(roomID string) func() {
+	value, _ := roomAvatarLocks.LoadOrStore(roomID, &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+func loadRoomAvatarState(conn *gorm.DB, roomID string) (MatrixRoomState, error) {
+	var current MatrixRoomState
+	err := conn.Where("room_id = ? AND event_type = ? AND state_key = ?", roomID, "m.room.avatar", "").First(&current).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return MatrixRoomState{}, nil
+	}
+	return current, err
+}
+
+// roomAvatarDisposition reports whether the current avatar was chosen by a
+// person. A generated event stores the MXC in org.community.generated_avatar.
+// A marker that does not match the URL is treated as a manual edit so an
+// older generated event cannot be replaced after a person changes it.
+func roomAvatarDisposition(content map[string]any) (manual, generated bool) {
+	url := avatarURLOf(content)
+	if url == "" {
+		return false, false
+	}
+	marker, _ := content[bridgeGeneratedRoomAvatarKey].(string)
+	if marker != "" && marker == url {
+		return false, true
+	}
+	return true, false
+}
+
+func avatarURLOf(content map[string]any) string {
+	if content == nil {
+		return ""
+	}
+	url, _ := content["url"].(string)
+	return strings.TrimSpace(url)
+}
+
+func roomAvatarFingerprintOf(content map[string]any) string {
+	if content == nil {
+		return ""
+	}
+	fingerprint, _ := content[roomAvatarFingerprintKey].(string)
+	return fingerprint
+}
+
+func isBridgeControlUser(userID string) bool {
+	localpart, _, ok := ParseMatrixUserID(userID)
+	return ok && strings.HasPrefix(localpart, "_ap_bridge_")
+}
+
+func isDefaultAvatarMXC(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	if strings.Contains(raw, "/"+defaultavatar.MediaPrefix) {
+		return true
+	}
+	return false
+}
+
+func usableRoomAvatarURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || isDefaultAvatarMXC(raw) || !validBridgeMXC(raw) {
+		return ""
+	}
+	return raw
+}
+
+func roomCreateActor(conn *gorm.DB, room *MatrixRoom) string {
+	if room == nil {
+		return ""
+	}
+	var state MatrixRoomState
+	if err := conn.Where("room_id = ? AND event_type = ? AND state_key = ?", room.RoomID, EventTypeRoomCreate, "").First(&state).Error; err != nil {
+		return room.Creator
+	}
+	if creator, ok := state.Content["creator"].(string); ok && strings.TrimSpace(creator) != "" {
+		return creator
+	}
+	var event MatrixEvent
+	if state.EventID != "" && conn.Select("sender").Where("event_id = ?", state.EventID).First(&event).Error == nil && event.Sender != "" {
+		return event.Sender
+	}
+	return room.Creator
+}
+
+func orderRoomAvatarMembers(ctx context.Context, conn *gorm.DB, roomID string, people []MatrixRoomMember, creator string) ([]MatrixRoomMember, error) {
+	keys := map[string]*roomAvatarSubject{}
+	var cursor roomAvatarSubject
+	haveCursor := false
+	for {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var events []MatrixEvent
+		query := conn.Select("event_id", "state_key", "content", "origin_server_ts", "stream_position", "depth").
+			Where("room_id = ? AND event_type = ?", roomID, EventTypeRoomMember).
+			Order("origin_server_ts ASC, stream_position ASC, depth ASC, event_id ASC").
+			Limit(200)
+		if haveCursor {
+			query = query.Where(
+				"origin_server_ts > ? OR (origin_server_ts = ? AND stream_position > ?) OR (origin_server_ts = ? AND stream_position = ? AND depth > ?) OR (origin_server_ts = ? AND stream_position = ? AND depth = ? AND event_id > ?)",
+				cursor.ts, cursor.ts, cursor.stream, cursor.ts, cursor.stream, cursor.depth, cursor.ts, cursor.stream, cursor.depth, cursor.eventID,
+			)
+		}
+		if err := query.Find(&events).Error; err != nil {
+			return nil, err
+		}
+		if len(events) == 0 {
+			break
+		}
+		finished := false
+		for _, event := range events {
+			cursor = roomAvatarSubject{ts: event.OriginServerTS, stream: event.StreamPosition, depth: event.Depth, eventID: event.EventID}
+			haveCursor = true
+			if event.StateKey == nil {
+				continue
+			}
+			userID := *event.StateKey
+			if _, want := indexRoomAvatarMember(people, userID); !want {
+				continue
+			}
+			membership, _ := event.Content["membership"].(string)
+			current := keys[userID]
+			switch membership {
+			case string(MembershipJoin):
+				if current == nil || !current.joined {
+					keys[userID] = &roomAvatarSubject{userID: userID, joined: true, ts: event.OriginServerTS, stream: event.StreamPosition, depth: event.Depth, eventID: event.EventID}
+				}
+			case string(MembershipInvite):
+				if current == nil {
+					keys[userID] = &roomAvatarSubject{userID: userID, joined: false, ts: event.OriginServerTS, stream: event.StreamPosition, depth: event.Depth, eventID: event.EventID}
+				}
+			}
+			if roomAvatarJoinsComplete(people, keys) {
+				finished = true
+				break
+			}
+		}
+		if finished || len(events) < 200 {
+			break
+		}
+	}
+	sort.Slice(people, func(i, j int) bool {
+		return roomAvatarEarlier(people[i].UserID, people[j].UserID, keys, creator)
+	})
+	return people, nil
+}
+
+func roomAvatarJoinsComplete(people []MatrixRoomMember, keys map[string]*roomAvatarSubject) bool {
+	for _, member := range people {
+		key := keys[member.UserID]
+		if key == nil || !key.joined {
+			return false
+		}
+	}
+	return true
+}
+
+func indexRoomAvatarMember(people []MatrixRoomMember, userID string) (int, bool) {
+	for i := range people {
+		if people[i].UserID == userID {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func roomAvatarEarlier(leftID, rightID string, keys map[string]*roomAvatarSubject, creator string) bool {
+	left, leftOK := keys[leftID]
+	right, rightOK := keys[rightID]
+	if leftOK != rightOK {
+		return leftOK
+	}
+	if !leftOK {
+		return leftID < rightID
+	}
+	if left.joined != right.joined {
+		return left.joined
+	}
+	if left.ts != right.ts {
+		return left.ts < right.ts
+	}
+	leftCreator := leftID == creator && !isBridgeControlUser(creator)
+	rightCreator := rightID == creator && !isBridgeControlUser(creator)
+	if leftCreator != rightCreator {
+		return leftCreator
+	}
+	if left.stream != right.stream {
+		return left.stream < right.stream
+	}
+	if left.depth != right.depth {
+		return left.depth < right.depth
+	}
+	if left.eventID != right.eventID {
+		return left.eventID < right.eventID
+	}
+	return leftID < rightID
+}
+
+func (hs *HomeServer) resolveRoomAvatarSubjects(ctx context.Context, conn *gorm.DB, roomID string, members []MatrixRoomMember) ([]roomAvatarSubject, error) {
+	ids := make([]string, len(members))
+	for i := range members {
+		ids[i] = members[i].UserID
+	}
+	var states []MatrixRoomState
+	if err := conn.Where("room_id = ? AND event_type = ? AND state_key IN ?", roomID, EventTypeRoomMember, ids).Find(&states).Error; err != nil {
+		return nil, err
+	}
+	byUser := map[string]map[string]any{}
+	for _, state := range states {
+		byUser[state.StateKey] = state.Content
+	}
+	published := map[string]memberProfile{}
+	if hs != nil {
+		published = hs.publishedProfilesFor(ctx, ids)
+	}
+	out := make([]roomAvatarSubject, len(members))
+	for i, member := range members {
+		profile := published[member.UserID]
+		url, name := resolveMemberAvatar(member, byUser[member.UserID], profile)
+		out[i] = roomAvatarSubject{userID: member.UserID, avatarURL: url, initial: memberInitial(name, member.UserID)}
+	}
+	return out, nil
+}
+
+func resolveMemberAvatar(member MatrixRoomMember, state map[string]any, published memberProfile) (avatarURL, name string) {
+	if state != nil {
+		if value, ok := state["avatar_url"].(string); ok {
+			avatarURL = usableRoomAvatarURL(value)
+		}
+		if value, ok := state["displayname"].(string); ok {
+			name = strings.TrimSpace(value)
+		}
+	}
+	if avatarURL == "" && member.AvatarURL != nil {
+		avatarURL = usableRoomAvatarURL(*member.AvatarURL)
+	}
+	if name == "" && member.DisplayName != nil {
+		name = strings.TrimSpace(*member.DisplayName)
+	}
+	if avatarURL == "" {
+		avatarURL = usableRoomAvatarURL(published.avatarURL)
+	}
+	if name == "" {
+		name = strings.TrimSpace(published.displayName)
+	}
+	return avatarURL, name
+}
+
+func memberInitial(name, userID string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		if localpart, _, ok := ParseMatrixUserID(userID); ok {
+			name = localpart
+		}
+	}
+	for _, r := range name {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return string(unicode.ToUpper(r))
+		}
+	}
+	return "?"
+}
+
+// roomAvatarSender chooses who may publish m.room.avatar. Bridge rooms and
+// rooms that still contain a bridge control account use that account. Native
+// rooms use a local joined member allowed by power levels, including room v12
+// creators derived by getRoomPowerLevels. An empty result means the update is
+// skipped.
+func (hs *HomeServer) roomAvatarSender(room *MatrixRoom, members []MatrixRoomMember) string {
+	if hs == nil || hs.Event == nil || room == nil {
+		return ""
+	}
+	bridge := strings.HasPrefix(room.RoomID, "!apdm_") || strings.HasPrefix(room.RoomID, "!apchat_")
+	controls := make([]string, 0, 1)
+	locals := make([]string, 0, len(members))
+	for _, member := range members {
+		if isBridgeControlUser(member.UserID) {
+			bridge = true
+			if member.Membership == MembershipJoin {
+				controls = append(controls, member.UserID)
+			}
+			continue
+		}
+		if member.Membership == MembershipJoin && hs.isLocalMatrixUser(member.UserID) {
+			locals = append(locals, member.UserID)
+		}
+	}
+	if bridge {
+		sort.Strings(controls)
+		for _, id := range controls {
+			if id == room.Creator {
+				return id
+			}
+		}
+		if len(controls) > 0 {
+			return controls[0]
+		}
+		return ""
+	}
+	sort.Strings(locals)
+	ordered := make([]string, 0, len(locals)+1)
+	if hs.isLocalMatrixUser(room.Creator) {
+		ordered = append(ordered, room.Creator)
+	}
+	for _, id := range locals {
+		if id != room.Creator {
+			ordered = append(ordered, id)
+		}
+	}
+	for _, id := range ordered {
+		joined := false
+		for _, member := range members {
+			if member.UserID == id && member.Membership == MembershipJoin {
+				joined = true
+				break
+			}
+		}
+		if !joined {
+			continue
+		}
+		if hs.Event.canUserSendStateEvent(room.RoomID, id, EventTypeRoomAvatar) {
+			return id
+		}
+	}
+	return ""
+}
+
+func (hs *HomeServer) isLocalMatrixUser(userID string) bool {
+	_, server, ok := ParseMatrixUserID(userID)
+	return ok && hs != nil && hs.Config != nil && server == hs.Config.ServerName
+}
+
+func (hs *HomeServer) syncRoomAvatar(roomID string) {
+	if hs == nil || roomID == "" {
+		return
+	}
+	_ = hs.syncBridgeRoomAvatar(context.Background(), roomID)
+}
+
 // Repair already-imported avatars too, independently of retrying downloads.
+// The same pass walks a cursor of ordinary memberships so historical
+// two-person and group rooms gain an avatar without a full-table scan.
 func (hs *HomeServer) refreshBridgeRoomAvatarBatch(ctx context.Context, after uint64) uint64 {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	pattern := "%!_ap:" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(hs.Config.ServerName)
 	var members []MatrixRoomMember
 	if err := db.GetDB().WithContext(ctx).Where("id > ? AND membership = ? AND user_id LIKE ? ESCAPE '!'", after, MembershipJoin, pattern).Order("id").Limit(10).Find(&members).Error; err != nil {
+		hs.scanGeneratedRoomAvatars(ctx, 20)
 		return after
 	}
 	if len(members) == 0 {
+		hs.scanGeneratedRoomAvatars(ctx, 20)
 		return 0
 	}
 	for _, member := range members {
@@ -135,5 +560,66 @@ func (hs *HomeServer) refreshBridgeRoomAvatarBatch(ctx context.Context, after ui
 		}
 		_ = hs.syncBridgeRoomAvatar(ctx, member.RoomID)
 	}
+	hs.scanGeneratedRoomAvatars(ctx, 20)
 	return after
+}
+
+// scanGeneratedRoomAvatars advances a per-server membership cursor. Each call
+// visits a small index range and refreshes distinct rooms once. The cursor
+// wraps after the last row so later profile changes are noticed without
+// restarting from a table-wide aggregation.
+func (hs *HomeServer) scanGeneratedRoomAvatars(ctx context.Context, limit int) {
+	if hs == nil || limit < 1 || ctx.Err() != nil {
+		return
+	}
+	hs.roomAvatarScanMu.Lock()
+	cursor := hs.roomAvatarScanID
+	hs.roomAvatarScanMu.Unlock()
+	var rows []MatrixRoomMember
+	err := db.GetDB().WithContext(ctx).Select("id", "room_id").
+		Where("id > ? AND membership IN ?", cursor, []MembershipState{MembershipJoin, MembershipInvite}).
+		Order("id").Limit(limit).Find(&rows).Error
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	if len(rows) == 0 {
+		hs.roomAvatarScanMu.Lock()
+		hs.roomAvatarScanID = 0
+		hs.roomAvatarScanMu.Unlock()
+		return
+	}
+	seen := map[string]struct{}{}
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			break
+		}
+		cursor = row.ID
+		if row.RoomID == "" {
+			continue
+		}
+		if _, ok := seen[row.RoomID]; ok {
+			continue
+		}
+		seen[row.RoomID] = struct{}{}
+		_ = hs.syncBridgeRoomAvatar(ctx, row.RoomID)
+	}
+	hs.roomAvatarScanMu.Lock()
+	if cursor > hs.roomAvatarScanID {
+		hs.roomAvatarScanID = cursor
+	}
+	hs.roomAvatarScanMu.Unlock()
+}
+
+// backfillGeneratedRoomAvatars walks membership ranges until the deadline.
+// It is idempotent: an unchanged fingerprint does not upload another image.
+func (hs *HomeServer) backfillGeneratedRoomAvatars(ctx context.Context) {
+	deadline, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for deadline.Err() == nil {
+		before := hs.roomAvatarScanID
+		hs.scanGeneratedRoomAvatars(deadline, 100)
+		if hs.roomAvatarScanID == before || hs.roomAvatarScanID == 0 {
+			return
+		}
+	}
 }

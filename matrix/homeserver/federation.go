@@ -632,6 +632,9 @@ func storeFederationPDU(hs *HomeServer, event map[string]any) (string, error) {
 		return p.EventID(), err
 	}
 	err = db.GetDB().Transaction(func(tx *gorm.DB) error { return persistVerifiedPDU(tx, hs, p, true) })
+	if err == nil && p.Type() == string(EventTypeRoomMember) {
+		hs.syncRoomAvatar(roomID)
+	}
 	return p.EventID(), err
 }
 

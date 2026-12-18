@@ -669,7 +669,7 @@ func (r *RoomService) persistFederationJoinContext(ctx context.Context, pj *prep
 		return errors.New("partial join state requires staged persistence")
 	}
 	room := MatrixRoom{RoomID: pj.roomID, RoomVersion: pj.version, Creator: pj.creator}
-	return db.GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := db.GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("room_id = ?", pj.roomID).FirstOrCreate(&room).Error; err != nil {
 			return err
 		}
@@ -705,6 +705,10 @@ func (r *RoomService) persistFederationJoinContext(ctx context.Context, pj *prep
 		}
 		return persistVerifiedPDUAtState(tx, r.HS, pj.join, true, pj.state, true)
 	})
+	if err == nil {
+		r.HS.syncRoomAvatar(pj.roomID)
+	}
+	return err
 }
 
 // processFederationJoinResponse validates and stores a loosely typed
