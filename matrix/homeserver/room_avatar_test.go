@@ -12,6 +12,7 @@ import (
 	"image/png"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kasuganosora/community/db"
 	"github.com/kasuganosora/community/models"
@@ -570,6 +571,187 @@ func TestPairAvatarSkipsWhenNobodyCanSend(t *testing.T) {
 	var count int64
 	require.NoError(t, db.GetDB().Model(&MatrixRoomState{}).Where("room_id = ? AND event_type = ?", created.RoomID, "m.room.avatar").Count(&count).Error)
 	require.Zero(t, count)
+}
+
+func TestPairAvatarLayoutVersionRefreshChangesFingerprint(t *testing.T) {
+	subject := []roomAvatarSubject{{userID: "@bob:example.org", avatarURL: "mxc://example.org/bob", initial: "B"}}
+	require.Equal(t, "pair-v2", pairAvatarLayoutVersion)
+	require.NotEqual(t, roomAvatarFingerprint("pair-v1", subject), roomAvatarFingerprint(pairAvatarLayoutVersion, subject))
+}
+
+func TestAPPairPrefersShadowWhenLocalJoinedFirst(t *testing.T) {
+	hs, conn := directBridgeDB(t)
+	seedDirectBridge(t, conn, 811, 2)
+	require.NoError(t, hs.ProcessDirectMessage(context.Background(), 811))
+	var delivery models.MatrixDMDelivery
+	require.NoError(t, conn.First(&delivery, "status_id = ?", 811).Error)
+	var account models.Account
+	require.NoError(t, conn.First(&account, 1).Error)
+	alice := "@alice:test.local"
+	ghost := hs.bridgeAccountID(account)
+	require.True(t, strings.HasSuffix(strings.SplitN(ghost, ":", 2)[0], "_ap"))
+	setJoinedAvatar(t, hs, delivery.RoomID, alice, "mxc://test.local/alice-face", "Alice")
+	setJoinedAvatar(t, hs, delivery.RoomID, ghost, "mxc://test.local/remote-face", "Remote")
+	setMemberJoinStamp(t, delivery.RoomID, alice, 10, 1, 0)
+	setMemberJoinStamp(t, delivery.RoomID, ghost, 40, 9, 9)
+	var room MatrixRoom
+	require.NoError(t, conn.First(&room, "room_id = ?", delivery.RoomID).Error)
+	assertGeneratedAvatar(t, hs, delivery.RoomID, "mxc://test.local/remote-face", room.Creator)
+}
+
+func TestNativePairPrefersRemoteMemberWhenLocalJoinedFirst(t *testing.T) {
+	hs := createTestHomeServer(t)
+	alice, bob := "@alice:test.local", "@bob:example.org"
+	roomID := createNativePair(t, hs, alice, bob)
+	setJoinedAvatar(t, hs, roomID, alice, "mxc://test.local/alice-face", "Alice")
+	setJoinedAvatar(t, hs, roomID, bob, "mxc://example.org/bob-face", "Bob")
+	clearMemberAvatarColumn(t, roomID, bob)
+	var state MatrixRoomState
+	require.NoError(t, db.GetDB().Where("room_id = ? AND event_type = ? AND state_key = ?", roomID, EventTypeRoomMember, bob).First(&state).Error)
+	require.Equal(t, "mxc://example.org/bob-face", state.Content["avatar_url"])
+	setMemberJoinStamp(t, roomID, alice, 10, 1, 0)
+	setMemberJoinStamp(t, roomID, bob, 40, 9, 9)
+	assertGeneratedAvatar(t, hs, roomID, "mxc://example.org/bob-face", alice)
+}
+
+func TestV12AdditionalCreatorWritesRemoteStateAvatar(t *testing.T) {
+	hs := createTestHomeServer(t)
+	carol, alice := "@carol:example.org", "@alice:test.local"
+	created, me := hs.Room.CreateRoom(carol, &CreateRoomRequest{
+		Preset:          "private_chat",
+		RoomVersion:     "12",
+		Invite:          []string{alice},
+		CreationContent: map[string]any{"additional_creators": []string{alice}},
+	})
+	require.Nil(t, me)
+	require.NoError(t, db.GetDB().Model(&MatrixRoom{}).Where("room_id = ?", created.RoomID).Update("creator", alice).Error)
+	_, me = hs.Room.JoinRoom(alice, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	require.NoError(t, db.GetDB().Model(&MatrixRoom{}).Where("room_id = ?", created.RoomID).Update("creator", carol).Error)
+	setJoinedAvatar(t, hs, created.RoomID, alice, "mxc://test.local/alice-face", "Alice")
+	setJoinedAvatar(t, hs, created.RoomID, carol, "mxc://example.org/carol-face", "Carol")
+	clearMemberAvatarColumn(t, created.RoomID, carol)
+	var member MatrixRoomState
+	require.NoError(t, db.GetDB().Where("room_id = ? AND event_type = ? AND state_key = ?", created.RoomID, EventTypeRoomMember, carol).First(&member).Error)
+	require.Equal(t, "mxc://example.org/carol-face", member.Content["avatar_url"])
+	setMemberJoinStamp(t, created.RoomID, alice, 10, 1, 0)
+	setMemberJoinStamp(t, created.RoomID, carol, 40, 9, 9)
+	assertGeneratedAvatar(t, hs, created.RoomID, "mxc://example.org/carol-face", alice)
+}
+
+func TestPeriodicScanBackfillsTailAfterStartupBackfillStops(t *testing.T) {
+	hs := createTestHomeServer(t)
+	before := maxMemberID(t)
+	for range 3 {
+		created, me := hs.Room.CreateRoom("@alice:test.local", &CreateRoomRequest{Preset: "private_chat"})
+		require.Nil(t, me)
+		require.NotEmpty(t, created.RoomID)
+	}
+	first := createNativePair(t, hs, "@alice:test.local", "@bob:example.org")
+	second := createNativePair(t, hs, "@alice:test.local", "@carol:example.org")
+	setJoinedAvatar(t, hs, first, "@alice:test.local", "mxc://test.local/alice-face", "Alice")
+	setJoinedAvatar(t, hs, first, "@bob:example.org", "mxc://example.org/bob-face", "Bob")
+	setJoinedAvatar(t, hs, second, "@alice:test.local", "mxc://test.local/alice-face", "Alice")
+	setJoinedAvatar(t, hs, second, "@carol:example.org", "mxc://example.org/carol-face", "Carol")
+	setMemberJoinStamp(t, first, "@alice:test.local", 10, 1, 0)
+	setMemberJoinStamp(t, first, "@bob:example.org", 40, 2, 0)
+	setMemberJoinStamp(t, second, "@alice:test.local", 10, 1, 0)
+	setMemberJoinStamp(t, second, "@carol:example.org", 40, 2, 0)
+	stripGeneratedAvatar(t, first)
+	stripGeneratedAvatar(t, second)
+	var tail MatrixRoomMember
+	require.NoError(t, db.GetDB().Where("room_id = ?", first).Order("id").First(&tail).Error)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	previous := roomAvatarBeforeRoom
+	roomAvatarBeforeRoom = func(_ context.Context, roomID string) error {
+		if roomID == first || roomID == second {
+			cancel()
+			return context.Canceled
+		}
+		return nil
+	}
+	t.Cleanup(func() { roomAvatarBeforeRoom = previous })
+	hs.roomAvatarScanID = before
+	hs.backfillGeneratedRoomAvatars(ctx)
+	require.Less(t, hs.roomAvatarScanID, tail.ID)
+	require.Zero(t, generatedAvatarCount(t, first))
+	require.Zero(t, generatedAvatarCount(t, second))
+
+	roomAvatarBeforeRoom = nil
+	for range 6 {
+		hs.refreshBridgeRoomAvatarBatch(context.Background(), 0)
+	}
+	assertStoredGeneratedAvatar(t, first, "mxc://example.org/bob-face", "@alice:test.local")
+	assertStoredGeneratedAvatar(t, second, "mxc://example.org/carol-face", "@alice:test.local")
+}
+
+func TestRoomAvatarScanContinuesWhenBridgeMemberBudgetIsExhausted(t *testing.T) {
+	hs := createTestHomeServer(t)
+	before := maxMemberID(t)
+	roomID := createNativePair(t, hs, "@alice:test.local", "@bob:example.org")
+	setJoinedAvatar(t, hs, roomID, "@alice:test.local", "mxc://test.local/alice-face", "Alice")
+	setJoinedAvatar(t, hs, roomID, "@bob:example.org", "mxc://example.org/bob-face", "Bob")
+	setMemberJoinStamp(t, roomID, "@alice:test.local", 10, 1, 0)
+	setMemberJoinStamp(t, roomID, "@bob:example.org", 40, 2, 0)
+	stripGeneratedAvatar(t, roomID)
+	require.NoError(t, db.GetDB().Create(&MatrixRoomMember{RoomID: "!bridge-only:test.local", UserID: "@remote_example_org_ap:test.local", Membership: MembershipJoin}).Error)
+	previous := bridgeMemberRefreshBudget
+	bridgeMemberRefreshBudget = -time.Second
+	t.Cleanup(func() { bridgeMemberRefreshBudget = previous })
+	hs.roomAvatarScanID = before
+	hs.refreshBridgeRoomAvatarBatch(context.Background(), 0)
+	assertStoredGeneratedAvatar(t, roomID, "mxc://example.org/bob-face", "@alice:test.local")
+}
+
+func maxMemberID(t *testing.T) uint64 {
+	t.Helper()
+	var id uint64
+	require.NoError(t, db.GetDB().Model(&MatrixRoomMember{}).Select("COALESCE(MAX(id), 0)").Scan(&id).Error)
+	return id
+}
+
+func createNativePair(t *testing.T, hs *HomeServer, local, remote string) string {
+	t.Helper()
+	created, me := hs.Room.CreateRoom(local, &CreateRoomRequest{Preset: "public_chat"})
+	require.Nil(t, me)
+	_, me = hs.Room.JoinRoom(remote, created.RoomID, &JoinRoomRequest{})
+	require.Nil(t, me)
+	return created.RoomID
+}
+
+func clearMemberAvatarColumn(t *testing.T, roomID, userID string) {
+	t.Helper()
+	require.NoError(t, db.GetDB().Model(&MatrixRoomMember{}).Where("room_id = ? AND user_id = ?", roomID, userID).UpdateColumn("avatar_url", "").Error)
+	var member MatrixRoomMember
+	require.NoError(t, db.GetDB().Where("room_id = ? AND user_id = ?", roomID, userID).First(&member).Error)
+	require.NotNil(t, member.AvatarURL)
+	require.Empty(t, *member.AvatarURL)
+}
+
+func stripGeneratedAvatar(t *testing.T, roomID string) {
+	t.Helper()
+	require.NoError(t, db.GetDB().Where("room_id = ? AND event_type = ?", roomID, "m.room.avatar").Delete(&MatrixEvent{}).Error)
+	require.NoError(t, db.GetDB().Where("room_id = ? AND event_type = ?", roomID, "m.room.avatar").Delete(&MatrixRoomState{}).Error)
+	require.NoError(t, db.GetDB().Model(&MatrixRoom{}).Where("room_id = ?", roomID).Update("avatar_url", nil).Error)
+}
+
+func generatedAvatarCount(t *testing.T, roomID string) int64 {
+	t.Helper()
+	var count int64
+	require.NoError(t, db.GetDB().Model(&MatrixRoomState{}).Where("room_id = ? AND event_type = ?", roomID, "m.room.avatar").Count(&count).Error)
+	return count
+}
+
+func assertStoredGeneratedAvatar(t *testing.T, roomID, wantURL, wantSender string) {
+	t.Helper()
+	state := roomAvatarState(t, roomID)
+	require.Equal(t, wantURL, state.Content["url"])
+	require.Equal(t, wantURL, state.Content[bridgeGeneratedRoomAvatarKey])
+	var event MatrixEvent
+	require.NoError(t, db.GetDB().Where("event_id = ?", state.EventID).First(&event).Error)
+	require.Equal(t, wantSender, event.Sender)
 }
 
 func TestRealLocalDirectRoomUsesFirstJoinedMember(t *testing.T) {

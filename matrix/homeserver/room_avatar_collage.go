@@ -32,7 +32,10 @@ const (
 	// groupAvatarLayoutVersion is mixed into the collage fingerprint so a
 	// layout change renders again instead of reusing an older image.
 	groupAvatarLayoutVersion = "wechat-grid-v1"
-	pairAvatarLayoutVersion  = "pair-v1"
+	// pairAvatarLayoutVersion is mixed into the two-person fingerprint. Bump it
+	// when the pair selection rule changes so a previously generated avatar is
+	// published again on backfill and on the periodic scan.
+	pairAvatarLayoutVersion  = "pair-v2"
 	roomAvatarFingerprintKey = "org.community.generated_avatar_fingerprint"
 	roomAvatarFetchTimeout   = 3 * time.Second
 )

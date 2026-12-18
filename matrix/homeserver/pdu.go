@@ -286,7 +286,17 @@ func preparePersistedLocalPDU(tx *gorm.DB, event *MatrixEvent) error {
 			return captureLegacyLocalState(tx, event, &room)
 		}
 	}
-	return buildLocalPDU(tx, hs, event, room.RoomVersion)
+	err := buildLocalPDU(tx, hs, event, room.RoomVersion)
+	if errors.Is(err, errUnsignedStatePDU) {
+		// Auth ancestors stored without a PDU cannot be re-signed without
+		// changing their ids. Keep the permitted local event as local state
+		// instead of failing the write.
+		if legacyErr := captureLegacyLocalState(tx, event, &room); legacyErr != nil {
+			return fmt.Errorf("%w: %v", err, legacyErr)
+		}
+		return nil
+	}
+	return err
 }
 
 // Room v11 moved the redaction target into content; the library's Redacts
@@ -325,6 +335,10 @@ const (
 	maxPrevEvents         = 20
 )
 
+// errUnsignedStatePDU means an auth event was stored locally without a
+// federation PDU, so it cannot authorize a newly signed child.
+var errUnsignedStatePDU = errors.New("legacy event without a signed PDU")
+
 // localAuthStatePDUs returns the current-state PDUs for the given (type,
 // state_key) tuples that exist in the room.
 func localAuthStatePDUs(tx *gorm.DB, roomID, version string, tuples []gmsl.StateKeyTuple) ([]gmsl.PDU, error) {
@@ -351,7 +365,7 @@ func localAuthStatePDUs(tx *gorm.DB, roomID, version string, tuples []gmsl.State
 			return nil, fmt.Errorf("state event %s (%s/%s): %w", s.EventID, s.EventType, s.StateKey, err)
 		}
 		if row.FederationJSON == "" {
-			return nil, fmt.Errorf("room %s contains legacy event %s without a signed PDU", roomID, row.EventID)
+			return nil, fmt.Errorf("room %s contains legacy event %s: %w", roomID, row.EventID, errUnsignedStatePDU)
 		}
 		pdu, err := parseAndValidatePDU(version, []byte(row.FederationJSON))
 		if err != nil {
