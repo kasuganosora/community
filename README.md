@@ -161,7 +161,7 @@ Issues and pull requests are welcome at [GitHub Issues](https://github.com/kasug
 
 ## License
 
-Community is released under the [MIT License](LICENSE). The vendored copy of gomatrixserverlib in `third_party/gomatrixserverlib` remains under the Apache License 2.0 (see its [LICENSE](third_party/gomatrixserverlib/LICENSE) and [NOTICE](NOTICE)).
+Community is released under [MITNC-1.0](LICENSE) (SPDX: LicenseRef-MITNC-1.0). The vendored copy of gomatrixserverlib in `third_party/gomatrixserverlib` remains under the Apache License 2.0 (see its [LICENSE](third_party/gomatrixserverlib/LICENSE) and [NOTICE](NOTICE)).
 
 ## Acknowledgements
 
