@@ -161,7 +161,7 @@ Issues und Pull Requests sind willkommen unter [GitHub Issues](https://github.co
 
 ## Lizenz
 
-Community steht unter der [MIT-Lizenz](LICENSE). Die mitgelieferte Kopie von gomatrixserverlib in `third_party/gomatrixserverlib` bleibt unter der Apache License 2.0 (siehe deren [LICENSE](third_party/gomatrixserverlib/LICENSE) und [NOTICE](NOTICE)).
+Community steht unter [MITNC-1.0](LICENSE) (SPDX: LicenseRef-MITNC-1.0). Die mitgelieferte Kopie von gomatrixserverlib in `third_party/gomatrixserverlib` bleibt unter der Apache License 2.0 (siehe deren [LICENSE](third_party/gomatrixserverlib/LICENSE) und [NOTICE](NOTICE)).
 
 ## Danksagung
 

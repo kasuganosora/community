@@ -161,7 +161,7 @@ Les tickets et pull requests sont les bienvenus sur [GitHub Issues](https://gith
 
 ## Licence
 
-Community est distribué sous [licence MIT](LICENSE). La copie intégrée de gomatrixserverlib dans `third_party/gomatrixserverlib` reste sous licence Apache 2.0 (voir son [LICENSE](third_party/gomatrixserverlib/LICENSE) et [NOTICE](NOTICE)).
+Community est distribué sous [MITNC-1.0](LICENSE) (SPDX: LicenseRef-MITNC-1.0). La copie intégrée de gomatrixserverlib dans `third_party/gomatrixserverlib` reste sous licence Apache 2.0 (voir son [LICENSE](third_party/gomatrixserverlib/LICENSE) et [NOTICE](NOTICE)).
 
 ## Remerciements
 
