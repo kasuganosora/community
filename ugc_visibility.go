@@ -320,13 +320,24 @@ func isRemoteUGCDepth(m map[string]any, depth int) bool {
 // RobotsTxt serves /robots.txt. Like Misskey, when visitors may not see
 // user content ("none"), crawlers are asked to skip profiles and posts.
 func RobotsTxt(c *gin.Context) {
-	body := "User-agent: *\nDisallow: /admin\nDisallow: /settings\n"
-	if moderation.Current().UGCVisibilityForVisitor == moderation.UGCNone {
-		body += "Disallow: /@\nDisallow: /notes\n"
+	none := moderation.Current().UGCVisibilityForVisitor == moderation.UGCNone
+	var b strings.Builder
+	b.WriteString("User-agent: *\nDisallow: /admin\nDisallow: /settings\n")
+	if none {
+		b.WriteString("Disallow: /@\nDisallow: /notes\nDisallow: /tags/\nDisallow: /archive/\n")
 	}
-	body += "Sitemap: " + strings.TrimRight(systemsettings.GetBaseURL(), "/") + "/sitemap.xml\n"
+	for _, agent := range []string{"archive.org_bot", "ia_archiver"} {
+		b.WriteString("\nUser-agent: " + agent + "\n")
+		b.WriteString("Disallow: /admin\nDisallow: /settings\n")
+		if none {
+			b.WriteString("Disallow: /@\nDisallow: /notes\nDisallow: /tags/\nDisallow: /archive/\n")
+		} else {
+			b.WriteString("Allow: /\nAllow: /@\nAllow: /tags/\nAllow: /archive/\nAllow: /sitemaps/\nAllow: /media/\nAllow: /emoji-assets/\nAllow: /card-images/\nAllow: /api/v1/avatars/default/\n")
+		}
+	}
+	b.WriteString("\nSitemap: " + strings.TrimRight(systemsettings.GetBaseURL(), "/") + "/sitemap.xml\n")
 	c.Header("Cache-Control", "public, max-age=300")
-	c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(body))
+	c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(b.String()))
 }
 
 // VisitorContentPolicy serves GET /api/v1/instance/visitor_policy so the

@@ -270,9 +270,9 @@ func TestRemoteIndexingSwitch(t *testing.T) {
 	require.NotContains(t, originPost.Meta.Description, "origin-blocked-body")
 
 	resetSitemap(t)
-	raw, err := Body(context.Background())
+	_, err := Refresh(context.Background(), true)
 	require.NoError(t, err)
-	xml := string(raw)
+	xml := AllSitemapXML()
 	require.NotContains(t, xml, "@erin")
 	require.NotContains(t, xml, "@nora")
 	require.NotContains(t, xml, "@cleo")

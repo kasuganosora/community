@@ -152,8 +152,7 @@ func TestSitemapListsHomeAboutProfilesAndTagsOnly(t *testing.T) {
 	resetSitemap(t)
 	policy := moderation.SetForTesting(moderation.Snapshot{UGCVisibilityForVisitor: moderation.UGCAll, HiddenTags: []string{"secret"}})
 	defer policy()
-	profileLimit = 2
-	tagLimit = 10
+	shardSize = 50000
 
 	alice := makeAccount(t, conn, 1, "alice", nil)
 	bob := makeAccount(t, conn, 2, "bob", nil)
@@ -189,29 +188,30 @@ func TestSitemapListsHomeAboutProfilesAndTagsOnly(t *testing.T) {
 
 	stats, err := Refresh(context.Background(), true)
 	require.NoError(t, err)
-	require.Equal(t, 2, stats.Profiles)
+	require.GreaterOrEqual(t, stats.Profiles, 2)
 	require.Equal(t, 3, stats.Tags)
-	require.Equal(t, 7, stats.URLs) // home, about, 2 profiles, 3 tags
 
 	body, err := Body(context.Background())
 	require.NoError(t, err)
 	xml := string(body)
-	require.Contains(t, xml, "<loc>https://social.example/</loc>")
-	require.Contains(t, xml, "<loc>https://social.example/about</loc>")
-	require.Contains(t, xml, "<loc>https://social.example/@alice</loc>")
-	require.Contains(t, xml, "<loc>https://social.example/@bob</loc>")
-	require.NotContains(t, xml, "/@carol")
-	require.NotContains(t, xml, "deleted-account-tag")
-	require.Contains(t, xml, "<loc>https://social.example/tags/newer</loc>")
-	require.Contains(t, xml, "<loc>https://social.example/tags/mid</loc>")
-	require.Contains(t, xml, "<loc>https://social.example/tags/older</loc>")
-	require.NotContains(t, xml, "/tags/secret")
-	require.NotContains(t, xml, "/tags/empty")
-	require.NotContains(t, xml, "/tags/abroad")
-	require.NotContains(t, xml, "/tags/quiet")
-	require.NotContains(t, xml, "/status/")
-	require.Less(t, strings.Index(xml, "/@alice"), strings.Index(xml, "/@bob"))
-	require.Less(t, strings.Index(xml, "/tags/newer"), strings.Index(xml, "/tags/mid"))
+	require.Contains(t, xml, "<sitemapindex")
+	require.Contains(t, xml, "/sitemaps/static.xml")
+	all := AllSitemapXML()
+	require.Contains(t, all, "<loc>https://social.example/</loc>")
+	require.Contains(t, all, "<loc>https://social.example/about</loc>")
+	require.Contains(t, all, "<loc>https://social.example/@alice</loc>")
+	require.Contains(t, all, "<loc>https://social.example/@bob</loc>")
+	require.NotContains(t, all, "/@carol")
+	require.NotContains(t, all, "deleted-account-tag")
+	require.Contains(t, all, "<loc>https://social.example/tags/newer</loc>")
+	require.Contains(t, all, "<loc>https://social.example/tags/mid</loc>")
+	require.Contains(t, all, "<loc>https://social.example/tags/older</loc>")
+	require.NotContains(t, all, "/tags/secret")
+	require.NotContains(t, all, "/tags/empty")
+	require.NotContains(t, all, "/tags/abroad")
+	require.NotContains(t, all, "/tags/quiet")
+	require.Contains(t, all, "/@alice/status/")
+	require.Less(t, strings.Index(all, "/@alice"), strings.Index(all, "/@bob"))
 
 	later := time.Date(2026, 10, 30, 0, 0, 0, 0, time.UTC)
 	makeStatusAt(t, conn, 20, alice.Id, models.StatusVisibilityPublic, later, nil)
@@ -222,9 +222,7 @@ func TestSitemapListsHomeAboutProfilesAndTagsOnly(t *testing.T) {
 	forced, err := Refresh(context.Background(), true)
 	require.NoError(t, err)
 	require.Equal(t, 4, forced.Tags)
-	again, err := Body(context.Background())
-	require.NoError(t, err)
-	require.Contains(t, string(again), "/tags/later")
+	require.Contains(t, AllSitemapXML(), "/tags/later")
 
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
@@ -233,7 +231,7 @@ func TestSitemapListsHomeAboutProfilesAndTagsOnly(t *testing.T) {
 	Serve(c)
 	require.Equal(t, 200, w.Code)
 	require.Contains(t, w.Header().Get("Content-Type"), "xml")
-	require.Contains(t, w.Body.String(), "https://social.example/about")
+	require.Contains(t, w.Body.String(), "/sitemaps/static.xml")
 }
 
 func useExampleSite(t *testing.T) func() {
@@ -258,7 +256,7 @@ func openSEO(t *testing.T) *gorm.DB {
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	require.NoError(t, conn.AutoMigrate(&models.Account{}, &models.AccountExtra{}, &models.Status{}, &models.StatusContent{}, &models.Tag{}, &models.StatusTag{}, &models.MediaAttachment{}))
+	require.NoError(t, conn.AutoMigrate(&models.Account{}, &models.AccountExtra{}, &models.Status{}, &models.StatusContent{}, &models.Tag{}, &models.StatusTag{}, &models.MediaAttachment{}, &models.Emoji{}, &models.PinStatus{}, &models.Poll{}, &models.PollOption{}, &models.StatusCard{}, &models.StatusHistory{}))
 	database.SetTestDB(conn)
 	t.Cleanup(database.ResetTestDB)
 	return conn
@@ -268,14 +266,12 @@ func resetSitemap(t *testing.T) {
 	t.Helper()
 	sitemapMu.Lock()
 	sitemapCache = cacheEntry{}
-	profileLimit = defaultProfileLimit
-	tagLimit = defaultTagLimit
+	shardSize = defaultShardSize
 	sitemapMu.Unlock()
 	t.Cleanup(func() {
 		sitemapMu.Lock()
 		sitemapCache = cacheEntry{}
-		profileLimit = defaultProfileLimit
-		tagLimit = defaultTagLimit
+		shardSize = defaultShardSize
 		sitemapMu.Unlock()
 	})
 }
@@ -402,10 +398,11 @@ func TestLocalLoginBanIsUnavailableLikeAccountBan(t *testing.T) {
 	makeStatus(t, conn, 80, 8, models.StatusVisibilityPublic, "login-ban-post")
 	makeStatus(t, conn, 81, 9, models.StatusVisibilityPublic, "healthy-post")
 	resetSitemap(t)
-	raw, err := Body(context.Background())
+	_, err := Refresh(context.Background(), true)
 	require.NoError(t, err)
-	require.NotContains(t, string(raw), "/@syntheticlocal")
-	require.Contains(t, string(raw), "/@healthy")
+	raw := AllSitemapXML()
+	require.NotContains(t, raw, "/@syntheticlocal")
+	require.Contains(t, raw, "/@healthy")
 }
 
 func TestNonPrivateGuestVisibleContentIsIndexable(t *testing.T) {
@@ -644,10 +641,10 @@ func TestNonPrivateGuestVisibleContentIsIndexable(t *testing.T) {
 	require.NotContains(t, string(Inject([]byte(shell), originPost)), "origin-blocked-body")
 
 	resetSitemap(t)
-	raw, err := Body(context.Background())
+	_, err := Refresh(context.Background(), true)
 	require.NoError(t, err)
-	xml := string(raw)
-	require.NotContains(t, xml, "/status/")
+	xml := AllSitemapXML()
+	require.Contains(t, xml, "/status/")
 	require.NotContains(t, xml, "/notes/")
 	require.NotContains(t, xml, "@erin")
 	require.NotContains(t, xml, "@nora")

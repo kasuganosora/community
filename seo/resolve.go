@@ -76,6 +76,18 @@ func Resolve(conn *gorm.DB, requestPath string) Document {
 			return Document{Code: 200}
 		}
 		return resolveCollection(conn, base, site, arg.acct, arg.collection)
+	case routeUserDirectory:
+		return resolveUserDirectory(base, site)
+	case routeProfileArchive:
+		if conn == nil {
+			return Document{Code: 200}
+		}
+		return resolveProfileArchive(conn, base, site, arg.acct)
+	case routeTagArchive:
+		if conn == nil {
+			return Document{Code: 200}
+		}
+		return resolveTagArchive(conn, base, site, arg.name)
 	default:
 		return notFound(site)
 	}
@@ -98,6 +110,9 @@ const (
 	routeStatus
 	routeNote
 	routeCollection
+	routeUserDirectory
+	routeProfileArchive
+	routeTagArchive
 )
 
 type routeArg struct {
@@ -109,6 +124,8 @@ type routeArg struct {
 
 func classify(p string) (routeKind, routeArg) {
 	switch p {
+	case "/archive/users":
+		return routeUserDirectory, routeArg{}
 	case "/":
 		return routeHome, routeArg{}
 	case "/about":
@@ -138,6 +155,9 @@ func classify(p string) (routeKind, routeArg) {
 		}
 		return routePrivate, routeArg{}
 	case "tags":
+		if len(parts) == 3 && parts[2] == "archive" && strings.Trim(parts[1], "#") != "" {
+			return routeTagArchive, routeArg{name: strings.TrimPrefix(parts[1], "#")}
+		}
 		if len(parts) != 2 || strings.Trim(parts[1], "#") == "" {
 			return routeNotFound, routeArg{}
 		}
@@ -153,6 +173,9 @@ func classify(p string) (routeKind, routeArg) {
 	case 2:
 		if parts[1] == "followers" || parts[1] == "following" {
 			return routeCollection, routeArg{acct: acct, collection: parts[1]}
+		}
+		if parts[1] == "archive" {
+			return routeProfileArchive, routeArg{acct: acct}
 		}
 		if id, ok := parseID(parts[1]); ok {
 			return routeStatus, routeArg{acct: acct, id: id}
@@ -696,6 +719,56 @@ func findAccount(conn *gorm.DB, raw string) (*models.Account, bool, error) {
 		return nil, true, nil
 	}
 	return &account, false, nil
+}
+
+func resolveUserDirectory(base, site string) Document {
+	if visitorUGCClosed() {
+		return notFound(site)
+	}
+	return Document{Code: 200, Meta: Meta{
+		Title:     "Public users - " + site,
+		Canonical: base + "/archive/users",
+		Type:      "website",
+		SiteName:  site,
+		NoIndex:   true,
+		Follow:    true,
+	}}
+}
+
+func resolveProfileArchive(conn *gorm.DB, base, site, acct string) Document {
+	account, missing, err := findAccount(conn, acct)
+	if err != nil {
+		return Document{Code: 200}
+	}
+	if missing || !ArchiveAccountEligible(conn, account) {
+		return notFound(site)
+	}
+	return Document{Code: 200, Meta: Meta{
+		Title:     "Archive - @" + account.Username + " - " + site,
+		Canonical: base + profilePath(account) + "/archive",
+		Type:      "website",
+		SiteName:  site,
+		NoIndex:   true,
+		Follow:    true,
+	}}
+}
+
+func resolveTagArchive(conn *gorm.DB, base, site, name string) Document {
+	if visitorUGCClosed() {
+		return notFound(site)
+	}
+	tag, err := models.FindTagByName(conn, name)
+	if err != nil || tag.StatusCount == 0 || moderation.Current().IsHiddenTag(tag.Name) {
+		return notFound(site)
+	}
+	return Document{Code: 200, Meta: Meta{
+		Title:     "#" + tag.Name + " archive - " + site,
+		Canonical: base + "/tags/" + url.PathEscape(tag.Name) + "/archive",
+		Type:      "website",
+		SiteName:  site,
+		NoIndex:   true,
+		Follow:    true,
+	}}
 }
 
 func splitAcct(raw string) (username, domain string) {
