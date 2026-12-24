@@ -166,12 +166,32 @@ func spaFallback(frontendDir string, indexHTML []byte) gin.HandlerFunc {
 			return
 		}
 
+		if seo.ServeMaybeArchive(c) {
+			return
+		}
+
 		// Per-URL title, description, and canonical are injected here. The
 		// shell also names the current hashed bundles, so it must not be
 		// cached and reused for a different path.
-		doc := seo.Resolve(db.GetDB(), p)
+		conn := db.GetDB()
+		doc := seo.Resolve(conn, p)
+		c.Header("Vary", "User-Agent, Via")
+		if seo.IsArchiveOrgRequest(c.Request) {
+			page := seo.RenderSnapshot(conn, p, c.Request.URL.RawQuery)
+			if doc.Code == 200 && !doc.Meta.NoIndex {
+				c.Header("Cache-Control", "public, max-age=300")
+			} else {
+				c.Header("Cache-Control", "no-store")
+			}
+			c.Data(doc.Code, "text/html; charset=utf-8", []byte(page))
+			return
+		}
+		html := seo.Inject(systemsettings.BrandIndexHTML(indexHTML), doc)
+		if body := seo.RenderSPABody(conn, p, c.Request.URL.RawQuery); body != "" {
+			html = seo.InjectBody(html, body, `<p><a href="/archive/users">Public users</a></p>`)
+		}
 		c.Header("Cache-Control", "no-store")
-		c.Data(doc.Code, "text/html; charset=utf-8", seo.Inject(systemsettings.BrandIndexHTML(indexHTML), doc))
+		c.Data(doc.Code, "text/html; charset=utf-8", html)
 	}
 }
 

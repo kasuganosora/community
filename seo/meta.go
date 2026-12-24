@@ -23,6 +23,7 @@ type Meta struct {
 	Image       string
 	SiteName    string
 	NoIndex     bool
+	Follow      bool
 }
 
 // Document is the HTTP status plus the head injected into the SPA shell.
@@ -61,6 +62,31 @@ func Inject(raw []byte, doc Document) []byte {
 	return []byte(out)
 }
 
+// InjectBody writes server-rendered HTML into the empty SPA mount node and
+// adds a noscript discovery fallback after it.
+func InjectBody(raw []byte, body, noscript string) []byte {
+	if body == "" && noscript == "" {
+		return raw
+	}
+	out := string(raw)
+	if body != "" {
+		replaced := strings.Replace(out, `<div id="app"></div>`, `<div id="app" data-ssr="1">`+body+`</div>`, 1)
+		if replaced == out {
+			replaced = strings.Replace(out, `<div id="app">`, `<div id="app" data-ssr="1">`+body, 1)
+		}
+		out = replaced
+	}
+	if noscript != "" {
+		block := "<noscript>" + noscript + "</noscript>"
+		if strings.Contains(out, "</body>") {
+			out = strings.Replace(out, "</body>", block+"\n  </body>", 1)
+		} else {
+			out += block
+		}
+	}
+	return []byte(out)
+}
+
 func renderMeta(m Meta) string {
 	var b strings.Builder
 	writeName := func(name, content string) {
@@ -77,7 +103,9 @@ func renderMeta(m Meta) string {
 	}
 	writeName("description", m.Description)
 	writeName("keywords", m.Keywords)
-	if m.NoIndex {
+	if m.NoIndex && m.Follow {
+		writeName("robots", "noindex,follow")
+	} else if m.NoIndex {
 		writeName("robots", "noindex")
 	}
 	if m.Canonical != "" {

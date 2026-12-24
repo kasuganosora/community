@@ -154,6 +154,14 @@ func TestRobotsTxtAdvertisesSitemap(t *testing.T) {
 	require.Contains(t, body, "Disallow: /admin\n")
 	require.Contains(t, body, "Disallow: /settings\n")
 	require.Contains(t, body, "Sitemap: https://social.example/sitemap.xml\n")
-	require.NotContains(t, body, "Disallow: /tags")
+	require.Contains(t, body, "User-agent: archive.org_bot\n")
+	require.Contains(t, body, "User-agent: ia_archiver\n")
+	require.Contains(t, body, "Allow: /archive/\n")
 	require.NotContains(t, body, "noindex")
+
+	head := httptest.NewRecorder()
+	hc, _ := gin.CreateTestContext(head)
+	hc.Request = httptest.NewRequest(http.MethodHead, "/robots.txt", nil)
+	RobotsTxt(hc)
+	require.Equal(t, http.StatusOK, head.Code)
 }

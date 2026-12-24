@@ -138,8 +138,10 @@ func SetRouter(app gin.IRouter) {
 	// ===== ActivityPub 联邦端点 =====
 	// WebFinger / NodeInfo
 	app.GET("/robots.txt", RobotsTxt)
+	app.HEAD("/robots.txt", RobotsTxt)
 	app.GET("/sitemap.xml", seo.Serve)
 	app.HEAD("/sitemap.xml", seo.Serve)
+	seo.RegisterRoutes(app)
 	app.GET("/.well-known/webfinger", activitypub.WebFinger)
 	app.GET("/.well-known/host-meta", activitypub.HostMeta)
 	app.GET(defaultassets.Prefix+":name", defaultassets.Handler)

@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -19,19 +20,14 @@ import (
 )
 
 const (
-	defaultProfileLimit = 1000
-	defaultTagLimit     = 1000
+	defaultShardSize = 50000
+	maxShardBytes    = 50 << 20
 )
 
-// profileLimit and tagLimit are the wave-1 caps: the most-posted public
-// local accounts, and the most recently used local hashtags. Individual
-// posts, /notes/ aliases, and remote profile mirrors are intentionally
-// absent. A guest can still index those pages from links when they are
-// not marked noindex.
+// shardSize is the sitemap protocol URL cap. Tests may lower it.
 var (
-	profileLimit = defaultProfileLimit
-	tagLimit     = defaultTagLimit
-	sitemapTTL   = 24 * time.Hour
+	shardSize  = defaultShardSize
+	sitemapTTL = 24 * time.Hour
 )
 
 // Stats is the sitemap the server is currently serving.
@@ -39,13 +35,16 @@ type Stats struct {
 	GeneratedAt time.Time `json:"generated_at,omitempty"`
 	Profiles    int       `json:"profiles"`
 	Tags        int       `json:"tags"`
+	Statuses    int       `json:"statuses"`
 	URLs        int       `json:"urls"`
+	Shards      int       `json:"shards"`
 }
 
 type cacheEntry struct {
-	at    time.Time
-	body  []byte
-	stats Stats
+	at     time.Time
+	index  []byte
+	shards map[string][]byte
+	stats  Stats
 }
 
 var (
@@ -53,8 +52,7 @@ var (
 	sitemapCache cacheEntry
 )
 
-// Start rebuilds the sitemap at boot (when the previous copy is older than
-// a day) and then once every 24 hours. Requests keep serving the last copy.
+// Start rebuilds the sitemap at boot and then once every 24 hours.
 func Start(ctx context.Context) {
 	go func() {
 		if _, err := Refresh(ctx, false); err != nil {
@@ -82,43 +80,77 @@ func Snapshot() Stats {
 	return sitemapCache.stats
 }
 
-// Refresh returns the cached sitemap, or rebuilds it. force is the admin
-// "rebuild now" path and the daily tick; a normal request reuses a copy
-// newer than sitemapTTL.
+// Refresh returns the cached sitemap, or rebuilds it.
 func Refresh(ctx context.Context, force bool) (Stats, error) {
 	sitemapMu.Lock()
 	defer sitemapMu.Unlock()
-	if !force && len(sitemapCache.body) > 0 && time.Since(sitemapCache.at) < sitemapTTL {
+	if !force && len(sitemapCache.index) > 0 && time.Since(sitemapCache.at) < sitemapTTL {
 		return sitemapCache.stats, nil
 	}
-	body, stats, err := build(ctx, db.GetDB())
+	return rebuildLocked(ctx)
+}
+
+func rebuildLocked(ctx context.Context) (Stats, error) {
+	index, shards, stats, err := build(ctx, db.GetDB())
 	if err != nil {
 		return Stats{}, err
 	}
 	stats.GeneratedAt = time.Now().UTC()
-	sitemapCache = cacheEntry{at: time.Now(), body: body, stats: stats}
+	sitemapCache = cacheEntry{at: time.Now(), index: index, shards: shards, stats: stats}
 	return stats, nil
 }
 
-// Body is the sitemap document, rebuilding when the daily copy is missing
-// or older than a day.
+// Body is the sitemap index document. A cold cache is built once.
 func Body(ctx context.Context) ([]byte, error) {
 	sitemapMu.Lock()
 	defer sitemapMu.Unlock()
-	if len(sitemapCache.body) > 0 && time.Since(sitemapCache.at) < sitemapTTL {
-		return append([]byte(nil), sitemapCache.body...), nil
+	if len(sitemapCache.index) == 0 || time.Since(sitemapCache.at) >= sitemapTTL {
+		if _, err := rebuildLocked(ctx); err != nil {
+			return nil, err
+		}
 	}
-	body, stats, err := build(ctx, db.GetDB())
-	if err != nil {
-		return nil, err
-	}
-	stats.GeneratedAt = time.Now().UTC()
-	sitemapCache = cacheEntry{at: time.Now(), body: body, stats: stats}
-	return append([]byte(nil), body...), nil
+	return append([]byte(nil), sitemapCache.index...), nil
 }
 
-// Serve handles GET /sitemap.xml.
+// Shard returns one generated sitemap shard.
+func Shard(name string) ([]byte, bool) {
+	sitemapMu.Lock()
+	defer sitemapMu.Unlock()
+	if len(sitemapCache.shards) == 0 {
+		if _, err := rebuildLocked(context.Background()); err != nil {
+			return nil, false
+		}
+	}
+	body, ok := sitemapCache.shards[name]
+	if !ok {
+		return nil, false
+	}
+	return append([]byte(nil), body...), true
+}
+
+// AllSitemapXML concatenates the index and every shard. Tests use it to
+// assert the published URL set.
+func AllSitemapXML() string {
+	sitemapMu.Lock()
+	defer sitemapMu.Unlock()
+	var b strings.Builder
+	b.Write(sitemapCache.index)
+	names := make([]string, 0, len(sitemapCache.shards))
+	for name := range sitemapCache.shards {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		b.Write(sitemapCache.shards[name])
+	}
+	return b.String()
+}
+
+// Serve handles GET/HEAD /sitemap.xml.
 func Serve(c *gin.Context) {
+	if !allowArchiveRequest(c) {
+		return
+	}
 	body, err := Body(c.Request.Context())
 	if err != nil {
 		c.Header("Cache-Control", "no-store")
@@ -126,7 +158,23 @@ func Serve(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "public, max-age=300")
-	c.Data(http.StatusOK, "application/xml; charset=utf-8", body)
+	writeMaybeHead(c, http.StatusOK, "application/xml; charset=utf-8", body)
+}
+
+// ServeShard handles GET/HEAD /sitemaps/:name.
+func ServeShard(c *gin.Context) {
+	if !allowArchiveRequest(c) {
+		return
+	}
+	name := c.Param("name")
+	body, ok := Shard(name)
+	if !ok {
+		c.Header("Cache-Control", "no-store")
+		c.Status(http.StatusNotFound)
+		return
+	}
+	c.Header("Cache-Control", "public, max-age=300")
+	writeMaybeHead(c, http.StatusOK, "application/xml; charset=utf-8", body)
 }
 
 // AdminStatus is GET /api/v1/admin/seo/sitemap.
@@ -134,8 +182,7 @@ func AdminStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, Snapshot())
 }
 
-// AdminRefresh is POST /api/v1/admin/seo/sitemap. It rebuilds immediately
-// instead of waiting for the daily job.
+// AdminRefresh is POST /api/v1/admin/seo/sitemap.
 func AdminRefresh(c *gin.Context) {
 	stats, err := Refresh(c.Request.Context(), true)
 	if err != nil {
@@ -145,6 +192,16 @@ func AdminRefresh(c *gin.Context) {
 	c.JSON(http.StatusOK, stats)
 }
 
+type sitemapIndex struct {
+	XMLName  xml.Name     `xml:"sitemapindex"`
+	Xmlns    string       `xml:"xmlns,attr"`
+	Sitemaps []sitemapLoc `xml:"sitemap"`
+}
+
+type sitemapLoc struct {
+	Loc string `xml:"loc"`
+}
+
 type urlset struct {
 	XMLName xml.Name `xml:"urlset"`
 	Xmlns   string   `xml:"xmlns,attr"`
@@ -152,50 +209,221 @@ type urlset struct {
 }
 
 type locURL struct {
-	Loc string `xml:"loc"`
+	Loc     string `xml:"loc"`
+	LastMod string `xml:"lastmod,omitempty"`
 }
 
-func build(ctx context.Context, conn *gorm.DB) ([]byte, Stats, error) {
+func build(ctx context.Context, conn *gorm.DB) ([]byte, map[string][]byte, Stats, error) {
 	base := strings.TrimRight(systemsettings.GetBaseURL(), "/")
-	locs := []string{base + "/", base + "/about"}
+	shards := map[string][]byte{}
 	stats := Stats{}
-	// When visitors cannot see user content, listing profiles and tags would
-	// send crawlers to sign-in walls (soft 404s). Homepage and about stay.
+	indexLocs := []string{}
+
+	static := []locURL{
+		{Loc: base + "/"},
+		{Loc: base + "/about"},
+	}
 	if conn != nil && moderation.Current().UGCVisibilityForVisitor != moderation.UGCNone {
-		names, err := publicProfiles(ctx, conn)
-		if err != nil {
-			return nil, Stats{}, err
-		}
-		stats.Profiles = len(names)
-		for _, name := range names {
-			locs = append(locs, profileLoc(base, name))
-		}
-		tagNames, err := recentTags(ctx, conn)
-		if err != nil {
-			return nil, Stats{}, err
-		}
-		stats.Tags = len(tagNames)
-		for _, name := range tagNames {
-			locs = append(locs, base+"/tags/"+url.PathEscape(name))
-		}
+		static = append(static, locURL{Loc: base + "/archive/users"})
 	}
-	stats.URLs = len(locs)
-	body, err := marshalLocs(locs)
+	staticBody, err := marshalURLSet(static)
 	if err != nil {
-		return nil, Stats{}, err
+		return nil, nil, Stats{}, err
 	}
-	return body, stats, nil
+	shards["static.xml"] = staticBody
+	indexLocs = append(indexLocs, base+"/sitemaps/static.xml")
+	stats.URLs += len(static)
+
+	if conn != nil && moderation.Current().UGCVisibilityForVisitor != moderation.UGCNone {
+		profiles, err := collectProfiles(ctx, conn, base)
+		if err != nil {
+			return nil, nil, Stats{}, err
+		}
+		stats.Profiles = len(profiles)
+		if err := writeShards(shards, &indexLocs, base, "profiles", profiles); err != nil {
+			return nil, nil, Stats{}, err
+		}
+		stats.URLs += len(profiles)
+
+		statuses, err := collectStatuses(ctx, conn, base)
+		if err != nil {
+			return nil, nil, Stats{}, err
+		}
+		stats.Statuses = len(statuses)
+		if err := writeShards(shards, &indexLocs, base, "statuses", statuses); err != nil {
+			return nil, nil, Stats{}, err
+		}
+		stats.URLs += len(statuses)
+
+		tags, err := collectTags(ctx, conn, base)
+		if err != nil {
+			return nil, nil, Stats{}, err
+		}
+		stats.Tags = len(tags)
+		if err := writeShards(shards, &indexLocs, base, "tags", tags); err != nil {
+			return nil, nil, Stats{}, err
+		}
+		stats.URLs += len(tags)
+	}
+
+	index, err := marshalIndex(indexLocs)
+	if err != nil {
+		return nil, nil, Stats{}, err
+	}
+	stats.Shards = len(shards)
+	return index, shards, stats, nil
+}
+
+func writeShards(shards map[string][]byte, indexLocs *[]string, base, kind string, urls []locURL) error {
+	if len(urls) == 0 {
+		return nil
+	}
+	size := shardSize
+	if size <= 0 {
+		size = defaultShardSize
+	}
+	n := 1
+	for start := 0; start < len(urls); start += size {
+		end := start + size
+		if end > len(urls) {
+			end = len(urls)
+		}
+		body, err := marshalURLSet(urls[start:end])
+		if err != nil {
+			return err
+		}
+		name := kind + "-" + itoa(n) + ".xml"
+		shards[name] = body
+		*indexLocs = append(*indexLocs, base+"/sitemaps/"+name)
+		n++
+	}
+	return nil
+}
+
+func collectProfiles(ctx context.Context, conn *gorm.DB, base string) ([]locURL, error) {
+	var accounts []models.Account
+	query := conn.WithContext(ctx).Model(&models.Account{}).
+		Where("accounts.domain IS NULL AND accounts.is_ban = ? AND accounts.no_index = ? AND accounts.require_signin_to_view = ? AND accounts.deletion_requested_at IS NULL AND accounts.deleted_at IS NULL", false, false, false)
+	if conn.Migrator().HasTable(&models.User{}) {
+		query = query.Joins("LEFT JOIN users ON users.id = accounts.user_id").
+			Where("users.id IS NULL OR users.is_ban = ?", false)
+	}
+	var last uint64
+	var out []locURL
+	for {
+		var batch []models.Account
+		q := query.Session(&gorm.Session{})
+		if last > 0 {
+			q = q.Where("accounts.id > ?", last)
+		}
+		if err := q.Order("accounts.id ASC").Limit(shardSize).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for i := range batch {
+			account := batch[i]
+			if !ArchiveAccountEligible(conn, &account) {
+				continue
+			}
+			item := locURL{Loc: profileLoc(base, account.Username)}
+			if account.UpdatedAt != nil {
+				item.LastMod = account.UpdatedAt.UTC().Format(time.RFC3339)
+			}
+			out = append(out, item)
+		}
+		last = batch[len(batch)-1].Id
+		if len(batch) < shardSize {
+			break
+		}
+	}
+	_ = accounts
+	return out, nil
+}
+
+func collectStatuses(ctx context.Context, conn *gorm.DB, base string) ([]locURL, error) {
+	var last uint64
+	var out []locURL
+	limit := shardSize
+	if limit <= 0 {
+		limit = defaultShardSize
+	}
+	for {
+		type row struct {
+			Id        uint64
+			Username  string
+			UpdatedAt *time.Time
+			CreatedAt *time.Time
+		}
+		var batch []row
+		q := eligibleStatusQuery(conn.WithContext(ctx)).
+			Select("statuses.id, accounts.username, statuses.updated_at, statuses.created_at")
+		if last > 0 {
+			q = q.Where("statuses.id > ?", last)
+		}
+		if err := q.Order("statuses.id ASC").Limit(limit).Scan(&batch).Error; err != nil {
+			return nil, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for _, item := range batch {
+			u := locURL{Loc: base + "/@" + url.PathEscape(item.Username) + "/status/" + itoa64(item.Id)}
+			switch {
+			case item.UpdatedAt != nil:
+				u.LastMod = item.UpdatedAt.UTC().Format(time.RFC3339)
+			case item.CreatedAt != nil:
+				u.LastMod = item.CreatedAt.UTC().Format(time.RFC3339)
+			}
+			out = append(out, u)
+		}
+		last = batch[len(batch)-1].Id
+		if len(batch) < limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func collectTags(ctx context.Context, conn *gorm.DB, base string) ([]locURL, error) {
+	type row struct {
+		Name      string
+		UpdatedAt string
+	}
+	var rows []row
+	err := conn.WithContext(ctx).Table("tags").
+		Select("tags.name, MAX(statuses.updated_at) AS updated_at").
+		Joins("JOIN status_tags ON status_tags.tag_id = tags.id").
+		Joins("JOIN statuses ON statuses.id = status_tags.status_id AND statuses.deleted_at IS NULL AND statuses.scheduled_at IS NULL AND statuses.visibility IN (?, ?) AND (statuses.reblog_id IS NULL OR statuses.reblog_id = 0) AND statuses.domain IS NULL", models.StatusVisibilityPublic, models.StatusVisibilityUnlisted).
+		Joins("JOIN accounts ON accounts.id = statuses.account_id AND accounts.domain IS NULL AND accounts.deleted_at IS NULL AND accounts.deletion_requested_at IS NULL AND accounts.is_ban = ? AND accounts.no_index = ? AND accounts.require_signin_to_view = ?", false, false, false).
+		Group("tags.id, tags.name").
+		Order("tags.id ASC").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	policy := moderation.Current()
+	out := make([]locURL, 0, len(rows))
+	for _, row := range rows {
+		if row.Name == "" || policy.IsHiddenTag(row.Name) {
+			continue
+		}
+		item := locURL{Loc: base + "/tags/" + url.PathEscape(row.Name)}
+		if row.UpdatedAt != "" {
+			item.LastMod = row.UpdatedAt
+		}
+		out = append(out, item)
+	}
+	return out, nil
 }
 
 func profileLoc(base, username string) string {
 	return base + "/@" + url.PathEscape(username)
 }
 
-func marshalLocs(locs []string) ([]byte, error) {
-	set := urlset{Xmlns: "http://www.sitemaps.org/schemas/sitemap/0.9", URLs: make([]locURL, len(locs))}
-	for i, loc := range locs {
-		set.URLs[i] = locURL{Loc: loc}
-	}
+func marshalURLSet(urls []locURL) ([]byte, error) {
+	set := urlset{Xmlns: "http://www.sitemaps.org/schemas/sitemap/0.9", URLs: urls}
 	body, err := xml.MarshalIndent(set, "", "  ")
 	if err != nil {
 		return nil, err
@@ -203,77 +431,32 @@ func marshalLocs(locs []string) ([]byte, error) {
 	return append([]byte(xml.Header), body...), nil
 }
 
-// publicProfiles returns up to profileLimit local accounts that visitors
-// may see, ordered by how many public posts they have written.
-func publicProfiles(ctx context.Context, conn *gorm.DB) ([]string, error) {
-	if profileLimit <= 0 {
-		return nil, nil
+func marshalIndex(locs []string) ([]byte, error) {
+	idx := sitemapIndex{Xmlns: "http://www.sitemaps.org/schemas/sitemap/0.9", Sitemaps: make([]sitemapLoc, len(locs))}
+	for i, loc := range locs {
+		idx.Sitemaps[i] = sitemapLoc{Loc: loc}
 	}
-	type row struct {
-		Username string
-	}
-	var rows []row
-	query := conn.WithContext(ctx).Model(&models.Account{}).
-		Select("accounts.username").
-		Joins("JOIN statuses ON statuses.account_id = accounts.id AND statuses.deleted_at IS NULL AND statuses.scheduled_at IS NULL AND statuses.visibility = ? AND (statuses.reblog_id IS NULL OR statuses.reblog_id = 0) AND statuses.domain IS NULL", models.StatusVisibilityPublic).
-		Where("accounts.domain IS NULL AND accounts.is_ban = ? AND accounts.no_index = ? AND accounts.require_signin_to_view = ? AND accounts.deletion_requested_at IS NULL", false, false, false)
-	if conn.Migrator().HasTable(&models.User{}) {
-		query = query.Joins("LEFT JOIN users ON users.id = accounts.user_id").
-			Where("users.id IS NULL OR users.is_ban = ?", false)
-	}
-	err := query.Group("accounts.id, accounts.username").
-		Order("COUNT(statuses.id) DESC, accounts.id ASC").
-		Limit(profileLimit).
-		Scan(&rows).Error
+	body, err := xml.MarshalIndent(idx, "", "  ")
 	if err != nil {
 		return nil, err
 	}
-	names := make([]string, 0, len(rows))
-	for _, row := range rows {
-		if row.Username != "" {
-			names = append(names, row.Username)
-		}
-	}
-	return names, nil
+	return append([]byte(xml.Header), body...), nil
 }
 
-// recentTags returns up to tagLimit hashtags used on a public local post,
-// most recently used first. Hidden tags are left out so the sitemap only
-// lists pages that are allowed to be indexed.
-//
-// tags.last_status_used_at is never written: new posts and imports only
-// bump status_count. Requiring it to be set dropped every tag. Recency is
-// the newest public local status that still links the tag.
-func recentTags(ctx context.Context, conn *gorm.DB) ([]string, error) {
-	if tagLimit <= 0 {
-		return nil, nil
+func itoa(n int) string {
+	return itoa64(uint64(n))
+}
+
+func itoa64(n uint64) string {
+	if n == 0 {
+		return "0"
 	}
-	type row struct {
-		Name string
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
 	}
-	var rows []row
-	err := conn.WithContext(ctx).Table("tags").
-		Select("tags.name").
-		Joins("JOIN status_tags ON status_tags.tag_id = tags.id").
-		Joins("JOIN statuses ON statuses.id = status_tags.status_id AND statuses.deleted_at IS NULL AND statuses.scheduled_at IS NULL AND statuses.visibility = ? AND (statuses.reblog_id IS NULL OR statuses.reblog_id = 0) AND statuses.domain IS NULL", models.StatusVisibilityPublic).
-		Joins("JOIN accounts ON accounts.id = statuses.account_id AND accounts.domain IS NULL AND accounts.deleted_at IS NULL AND accounts.deletion_requested_at IS NULL AND accounts.is_ban = ? AND accounts.require_signin_to_view = ?", false, false).
-		Group("tags.id, tags.name").
-		Order("MAX(statuses.created_at) DESC, tags.id DESC").
-		Limit(tagLimit + 100).
-		Scan(&rows).Error
-	if err != nil {
-		return nil, err
-	}
-	names := make([]string, 0, tagLimit)
-	policy := moderation.Current()
-	for _, row := range rows {
-		if row.Name == "" || policy.IsHiddenTag(row.Name) {
-			continue
-		}
-		names = append(names, row.Name)
-		if len(names) == tagLimit {
-			break
-		}
-	}
-	return names, nil
+	return string(buf[i:])
 }
