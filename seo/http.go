@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	archiveRPM   = 60
-	archiveBurst = 20
+	archiveRPM          = 60
+	archiveBurst        = 20
+	maxArchiveLimitKeys = 20000
 )
 
 type ipWindow struct {
@@ -77,6 +78,7 @@ func allowArchiveRequest(c *gin.Context) bool {
 	now := time.Now()
 	archiveLimitMu.Lock()
 	defer archiveLimitMu.Unlock()
+	sweepArchiveLimitsLocked(now)
 	win := archiveLimits[ip]
 	if win == nil || now.After(win.resetAt) {
 		archiveLimits[ip] = &ipWindow{count: 1, resetAt: now.Add(time.Minute)}
@@ -90,4 +92,40 @@ func allowArchiveRequest(c *gin.Context) bool {
 	}
 	win.count++
 	return true
+}
+
+func sweepArchiveLimitsLocked(now time.Time) {
+	for ip, win := range archiveLimits {
+		if win == nil || now.After(win.resetAt) {
+			delete(archiveLimits, ip)
+		}
+	}
+	if len(archiveLimits) <= maxArchiveLimitKeys {
+		return
+	}
+	type aged struct {
+		ip string
+		at time.Time
+	}
+	items := make([]aged, 0, len(archiveLimits))
+	for ip, win := range archiveLimits {
+		items = append(items, aged{ip: ip, at: win.resetAt})
+	}
+	// Drop the windows that expire soonest until the map is back under the cap.
+	for len(archiveLimits) > maxArchiveLimitKeys && len(items) > 0 {
+		oldest := 0
+		for i := 1; i < len(items); i++ {
+			if items[i].at.Before(items[oldest].at) {
+				oldest = i
+			}
+		}
+		delete(archiveLimits, items[oldest].ip)
+		items = append(items[:oldest], items[oldest+1:]...)
+	}
+}
+
+func archiveLimitSize() int {
+	archiveLimitMu.Lock()
+	defer archiveLimitMu.Unlock()
+	return len(archiveLimits)
 }

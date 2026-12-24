@@ -21,7 +21,7 @@ import (
 
 const (
 	defaultShardSize = 50000
-	maxShardBytes    = 50 << 20
+	sitemapBuildWait = 30 * time.Second
 )
 
 // shardSize is the sitemap protocol URL cap. Tests may lower it.
@@ -41,15 +41,17 @@ type Stats struct {
 }
 
 type cacheEntry struct {
-	at     time.Time
-	index  []byte
-	shards map[string][]byte
-	stats  Stats
+	at        time.Time
+	index     []byte
+	shards    map[string][]byte
+	stats     Stats
+	ugcClosed bool
 }
 
 var (
-	sitemapMu    sync.Mutex
-	sitemapCache cacheEntry
+	sitemapMu      sync.Mutex
+	sitemapBuildMu sync.Mutex
+	sitemapCache   cacheEntry
 )
 
 // Start rebuilds the sitemap at boot and then once every 24 hours.
@@ -65,7 +67,7 @@ func Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if _, err := Refresh(context.Background(), true); err != nil {
+				if _, err := Refresh(ctx, true); err != nil {
 					log.Warn("sitemap: %v", err)
 				}
 			}
@@ -80,47 +82,71 @@ func Snapshot() Stats {
 	return sitemapCache.stats
 }
 
-// Refresh returns the cached sitemap, or rebuilds it.
-func Refresh(ctx context.Context, force bool) (Stats, error) {
-	sitemapMu.Lock()
-	defer sitemapMu.Unlock()
-	if !force && len(sitemapCache.index) > 0 && time.Since(sitemapCache.at) < sitemapTTL {
-		return sitemapCache.stats, nil
-	}
-	return rebuildLocked(ctx)
+func cacheFreshLocked() bool {
+	return len(sitemapCache.index) > 0 && time.Since(sitemapCache.at) < sitemapTTL && sitemapCache.ugcClosed == visitorUGCClosed()
 }
 
-func rebuildLocked(ctx context.Context) (Stats, error) {
-	index, shards, stats, err := build(ctx, db.GetDB())
+func detachedBuildContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	base := context.Background()
+	if ctx != nil {
+		base = context.WithoutCancel(ctx)
+	}
+	return context.WithTimeout(base, sitemapBuildWait)
+}
+
+func ensureSitemap(ctx context.Context, force bool) error {
+	sitemapMu.Lock()
+	fresh := !force && cacheFreshLocked()
+	sitemapMu.Unlock()
+	if fresh {
+		return nil
+	}
+	sitemapBuildMu.Lock()
+	defer sitemapBuildMu.Unlock()
+	sitemapMu.Lock()
+	fresh = !force && cacheFreshLocked()
+	sitemapMu.Unlock()
+	if fresh {
+		return nil
+	}
+	buildCtx, cancel := detachedBuildContext(ctx)
+	defer cancel()
+	index, shards, stats, err := build(buildCtx, db.GetDB())
 	if err != nil {
-		return Stats{}, err
+		return err
 	}
 	stats.GeneratedAt = time.Now().UTC()
-	sitemapCache = cacheEntry{at: time.Now(), index: index, shards: shards, stats: stats}
-	return stats, nil
+	sitemapMu.Lock()
+	sitemapCache = cacheEntry{at: time.Now(), index: index, shards: shards, stats: stats, ugcClosed: visitorUGCClosed()}
+	sitemapMu.Unlock()
+	return nil
+}
+
+// Refresh returns the cached sitemap, or rebuilds it.
+func Refresh(ctx context.Context, force bool) (Stats, error) {
+	if err := ensureSitemap(ctx, force); err != nil {
+		return Stats{}, err
+	}
+	return Snapshot(), nil
 }
 
 // Body is the sitemap index document. A cold cache is built once.
 func Body(ctx context.Context) ([]byte, error) {
+	if err := ensureSitemap(ctx, false); err != nil {
+		return nil, err
+	}
 	sitemapMu.Lock()
 	defer sitemapMu.Unlock()
-	if len(sitemapCache.index) == 0 || time.Since(sitemapCache.at) >= sitemapTTL {
-		if _, err := rebuildLocked(ctx); err != nil {
-			return nil, err
-		}
-	}
 	return append([]byte(nil), sitemapCache.index...), nil
 }
 
 // Shard returns one generated sitemap shard.
 func Shard(name string) ([]byte, bool) {
+	if err := ensureSitemap(context.Background(), false); err != nil {
+		return nil, false
+	}
 	sitemapMu.Lock()
 	defer sitemapMu.Unlock()
-	if len(sitemapCache.shards) == 0 {
-		if _, err := rebuildLocked(context.Background()); err != nil {
-			return nil, false
-		}
-	}
 	body, ok := sitemapCache.shards[name]
 	if !ok {
 		return nil, false
@@ -167,6 +193,11 @@ func ServeShard(c *gin.Context) {
 		return
 	}
 	name := c.Param("name")
+	if visitorUGCClosed() && name != "static.xml" {
+		c.Header("Cache-Control", "no-store")
+		c.Status(http.StatusNotFound)
+		return
+	}
 	body, ok := Shard(name)
 	if !ok {
 		c.Header("Cache-Control", "no-store")
@@ -222,9 +253,6 @@ func build(ctx context.Context, conn *gorm.DB) ([]byte, map[string][]byte, Stats
 	static := []locURL{
 		{Loc: base + "/"},
 		{Loc: base + "/about"},
-	}
-	if conn != nil && moderation.Current().UGCVisibilityForVisitor != moderation.UGCNone {
-		static = append(static, locURL{Loc: base + "/archive/users"})
 	}
 	staticBody, err := marshalURLSet(static)
 	if err != nil {
@@ -301,7 +329,6 @@ func writeShards(shards map[string][]byte, indexLocs *[]string, base, kind strin
 }
 
 func collectProfiles(ctx context.Context, conn *gorm.DB, base string) ([]locURL, error) {
-	var accounts []models.Account
 	query := conn.WithContext(ctx).Model(&models.Account{}).
 		Where("accounts.domain IS NULL AND accounts.is_ban = ? AND accounts.no_index = ? AND accounts.require_signin_to_view = ? AND accounts.deletion_requested_at IS NULL AND accounts.deleted_at IS NULL", false, false, false)
 	if conn.Migrator().HasTable(&models.User{}) {
@@ -324,7 +351,7 @@ func collectProfiles(ctx context.Context, conn *gorm.DB, base string) ([]locURL,
 		}
 		for i := range batch {
 			account := batch[i]
-			if !ArchiveAccountEligible(conn, &account) {
+			if account.Username == "" || !account.IsLocal() || account.IsBan || account.NoIndex || account.RequireSigninToView || account.DeletionRequestedAt != nil {
 				continue
 			}
 			item := locURL{Loc: profileLoc(base, account.Username)}
@@ -338,7 +365,6 @@ func collectProfiles(ctx context.Context, conn *gorm.DB, base string) ([]locURL,
 			break
 		}
 	}
-	_ = accounts
 	return out, nil
 }
 
@@ -392,11 +418,16 @@ func collectTags(ctx context.Context, conn *gorm.DB, base string) ([]locURL, err
 		UpdatedAt string
 	}
 	var rows []row
-	err := conn.WithContext(ctx).Table("tags").
+	query := conn.WithContext(ctx).Table("tags").
 		Select("tags.name, MAX(statuses.updated_at) AS updated_at").
 		Joins("JOIN status_tags ON status_tags.tag_id = tags.id").
-		Joins("JOIN statuses ON statuses.id = status_tags.status_id AND statuses.deleted_at IS NULL AND statuses.scheduled_at IS NULL AND statuses.visibility IN (?, ?) AND (statuses.reblog_id IS NULL OR statuses.reblog_id = 0) AND statuses.domain IS NULL", models.StatusVisibilityPublic, models.StatusVisibilityUnlisted).
-		Joins("JOIN accounts ON accounts.id = statuses.account_id AND accounts.domain IS NULL AND accounts.deleted_at IS NULL AND accounts.deletion_requested_at IS NULL AND accounts.is_ban = ? AND accounts.no_index = ? AND accounts.require_signin_to_view = ?", false, false, false).
+		Joins("JOIN statuses ON statuses.id = status_tags.status_id AND statuses.deleted_at IS NULL AND statuses.scheduled_at IS NULL AND (statuses.visibility = ? OR statuses.visibility = ?) AND (statuses.reblog_id IS NULL OR statuses.reblog_id = 0) AND statuses.domain IS NULL", models.StatusVisibilityPublic, models.StatusVisibilityUnlisted).
+		Joins("JOIN accounts ON accounts.id = statuses.account_id AND accounts.domain IS NULL AND accounts.deleted_at IS NULL AND accounts.deletion_requested_at IS NULL AND accounts.is_ban = ? AND accounts.no_index = ? AND accounts.require_signin_to_view = ?", false, false, false)
+	if conn.Migrator().HasTable(&models.User{}) {
+		query = query.Joins("LEFT JOIN users ON users.id = accounts.user_id").
+			Where("users.id IS NULL OR users.is_ban = ?", false)
+	}
+	err := query.
 		Group("tags.id, tags.name").
 		Order("tags.id ASC").
 		Scan(&rows).Error
@@ -410,12 +441,35 @@ func collectTags(ctx context.Context, conn *gorm.DB, base string) ([]locURL, err
 			continue
 		}
 		item := locURL{Loc: base + "/tags/" + url.PathEscape(row.Name)}
-		if row.UpdatedAt != "" {
-			item.LastMod = row.UpdatedAt
+		if lastmod := formatSitemapTime(row.UpdatedAt); lastmod != "" {
+			item.LastMod = lastmod
 		}
 		out = append(out, item)
 	}
 	return out, nil
+}
+
+func formatSitemapTime(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+	}
+	for _, layout := range layouts {
+		if parsed, err := time.Parse(layout, raw); err == nil {
+			return parsed.UTC().Format(time.RFC3339)
+		}
+		if parsed, err := time.ParseInLocation(layout, raw, time.UTC); err == nil {
+			return parsed.UTC().Format(time.RFC3339)
+		}
+	}
+	return ""
 }
 
 func profileLoc(base, username string) string {

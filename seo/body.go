@@ -2,6 +2,7 @@ package seo
 
 import (
 	"html"
+	"io"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"github.com/kasuganosora/community/models"
 	"github.com/kasuganosora/community/moderation"
 	"github.com/kasuganosora/community/systemsettings"
+	xhtml "golang.org/x/net/html"
 	"gorm.io/gorm"
 )
 
@@ -52,8 +54,14 @@ func RenderSPABody(conn *gorm.DB, requestPath, rawQuery string) string {
 
 // RenderSnapshot returns a self-contained JS-free document for archive.org.
 func RenderSnapshot(conn *gorm.DB, requestPath, rawQuery string) string {
+	_, page := FinalizeSnapshot(conn, Resolve(conn, requestPath), requestPath, rawQuery)
+	return page
+}
+
+// FinalizeSnapshot renders the archive.org document and returns the Document
+// after privacy stripping so callers can set cache headers from the same meta.
+func FinalizeSnapshot(conn *gorm.DB, doc Document, requestPath, rawQuery string) (Document, string) {
 	p := cleanPath(requestPath)
-	doc := Resolve(conn, p)
 	var body string
 	if conn != nil && !visitorUGCClosed() {
 		kind, arg := classify(p)
@@ -67,7 +75,7 @@ func RenderSnapshot(conn *gorm.DB, requestPath, rawQuery string) string {
 		case routeTag:
 			body = renderTagBody(conn, arg.name, true)
 		case routeUserDirectory, routeProfileArchive, routeTagArchive:
-			return RenderArchive(conn, p, rawQuery)
+			return doc, RenderArchive(conn, p, rawQuery)
 		}
 	}
 	if body == "" && (classifyKind(p) == routeProfile || classifyKind(p) == routeStatus) {
@@ -77,8 +85,17 @@ func RenderSnapshot(conn *gorm.DB, requestPath, rawQuery string) string {
 			doc.Meta.Description = "Profile on " + siteName() + "."
 		}
 		doc.Meta.NoIndex = true
+		doc.Meta.Image = ""
 	}
-	return wrapSnapshot(doc, body)
+	return doc, wrapSnapshot(doc, body)
+}
+
+// ArchiveHTMLCacheControl chooses cache headers for an archive.org snapshot.
+func ArchiveHTMLCacheControl(doc Document, preview bool) string {
+	if preview || doc.Code != 200 || doc.Meta.NoIndex {
+		return "no-store"
+	}
+	return "public, max-age=300"
 }
 
 func classifyKind(p string) routeKind {
@@ -135,10 +152,6 @@ func snapshotFooter() string {
 	return `<footer><nav><a href="/archive/users">Public users</a> · <a href="/">Home</a></nav></footer>`
 }
 
-func noscriptLinks() string {
-	return `<p><a href="/archive/users">Public users</a> · <a href="/about">About</a></p>`
-}
-
 func renderHomeBody(conn *gorm.DB) string {
 	var b strings.Builder
 	b.WriteString(`<main><p><a href="/archive/users">Browse public users</a></p>`)
@@ -153,14 +166,16 @@ func renderProfileBody(conn *gorm.DB, acct string, rich bool) string {
 	if err != nil || missing || !ArchiveAccountEligible(conn, account) {
 		return ""
 	}
-	_ = conn.Preload("Extra").First(account, account.Id).Error
+	_ = conn.Preload("Extra").Preload("Emojis").First(account, account.Id).Error
 	var b strings.Builder
 	b.WriteString("<article class=\"profile\">")
 	if rich {
 		if src := headerSrc(account); src != "" {
 			b.WriteString(`<img src="` + html.EscapeString(src) + `" alt="">`)
 		}
-		b.WriteString(`<img src="` + html.EscapeString(avatarSrc(account)) + `" alt="` + html.EscapeString(displayName(account)) + `">`)
+		if src := avatarSrc(account); src != "" {
+			b.WriteString(`<img src="` + html.EscapeString(src) + `" alt="` + html.EscapeString(displayName(account)) + `">`)
+		}
 	} else if src := avatarSrc(account); src != "" {
 		b.WriteString(`<img src="` + html.EscapeString(src) + `" alt="` + html.EscapeString(displayName(account)) + `">`)
 	}
@@ -174,7 +189,7 @@ func renderProfileBody(conn *gorm.DB, acct string, rich bool) string {
 	}
 	note := account.NoteHTML(htmlsafe.OptionsForBaseURL(systemsettings.GetBaseURL()))
 	if rich {
-		note = injectEmojis(note, nil)
+		note = injectEmojis(note, account.Emojis)
 	} else {
 		note = htmlsafe.PlainText(note)
 		note = html.EscapeString(note)
@@ -218,7 +233,7 @@ func renderStatusBody(conn *gorm.DB, acct string, id uint64, rich bool) string {
 	if !ok || !ArchiveStatusEligible(conn, status, account) {
 		return ""
 	}
-	return renderOneStatus(conn, status, rich, rich)
+	return renderOneStatus(conn, status, rich, rich, false)
 }
 
 func renderTagBody(conn *gorm.DB, name string, rich bool) string {
@@ -263,9 +278,11 @@ func renderProfileArchive(conn *gorm.DB, acct string, maxID uint64) string {
 		return ""
 	}
 	limit := archivePageSize
-	posts := listEligibleStatuses(conn, account.Id, 0, "", limit+1)
+	var posts []*models.Status
 	if maxID > 0 {
 		posts = listEligibleStatusesBefore(conn, account.Id, 0, maxID, limit+1)
+	} else {
+		posts = listEligibleStatuses(conn, account.Id, 0, "", limit+1)
 	}
 	hasMore := len(posts) > limit
 	if hasMore {
@@ -308,7 +325,7 @@ func pager(base string, lastID uint64, hasMore, hasNewer bool) string {
 	var b strings.Builder
 	b.WriteString("<nav>")
 	if hasNewer {
-		b.WriteString(`<a href="` + html.EscapeString(base) + `">Newer</a> `)
+		b.WriteString(`<a href="` + html.EscapeString(base) + `">Newest</a> `)
 	}
 	if hasMore && lastID > 0 {
 		b.WriteString(`<a href="` + html.EscapeString(base+"?max_id="+strconv.FormatUint(lastID, 10)) + `">Older</a>`)
@@ -336,16 +353,22 @@ func renderStatusList(posts []*models.Status) string {
 	return b.String()
 }
 
-func renderOneStatus(conn *gorm.DB, status *models.Status, rich, withThread bool) string {
+func renderOneStatus(conn *gorm.DB, status *models.Status, rich, withThread, prepared bool) string {
 	if status.Account == nil {
 		return ""
 	}
-	models.AttachEditFlags(conn, []*models.Status{status})
-	_ = models.AttachQuotes(conn, []*models.Status{status})
+	if !prepared {
+		models.AttachEditFlags(conn, []*models.Status{status})
+		_ = models.AttachQuotes(conn, []*models.Status{status})
+	}
 	var b strings.Builder
 	href := profilePath(status.Account) + "/status/" + strconv.FormatUint(status.Id, 10)
 	b.WriteString("<article>")
-	b.WriteString(`<p><img src="` + html.EscapeString(avatarSrc(status.Account)) + `" alt="` + html.EscapeString(displayName(status.Account)) + `"> `)
+	if src := avatarSrc(status.Account); src != "" {
+		b.WriteString(`<p><img src="` + html.EscapeString(src) + `" alt="` + html.EscapeString(displayName(status.Account)) + `"> `)
+	} else {
+		b.WriteString("<p>")
+	}
 	b.WriteString(`<a href="` + html.EscapeString(profilePath(status.Account)) + `">` + html.EscapeString(displayName(status.Account)) + `</a> `)
 	b.WriteString(`<a href="` + html.EscapeString(profilePath(status.Account)) + `">@` + html.EscapeString(status.Account.Username) + `</a></p>`)
 	if status.CreatedAt != nil {
@@ -379,7 +402,7 @@ func renderOneStatus(conn *gorm.DB, status *models.Status, rich, withThread bool
 	}
 	if withThread {
 		b.WriteString(renderThread(conn, status))
-	} else if status.InReplyToId != nil && *status.InReplyToId > 0 {
+	} else if !prepared && status.InReplyToId != nil && *status.InReplyToId > 0 {
 		if parent, ok := loadStatusByID(conn, *status.InReplyToId); ok && ArchiveStatusEligible(conn, parent, parent.Account) {
 			b.WriteString(`<p>In reply to <a href="` + html.EscapeString(profilePath(parent.Account)+"/status/"+strconv.FormatUint(parent.Id, 10)) + `">previous post</a></p>`)
 		}
@@ -392,7 +415,7 @@ func renderOneStatus(conn *gorm.DB, status *models.Status, rich, withThread bool
 func renderMedia(status *models.Status) string {
 	var b strings.Builder
 	for _, media := range status.Attachments {
-		if media == nil || !media.ProcessPublishable() || media.FileName == "" || media.FileName == "processing" {
+		if media == nil || !media.ProcessPublishable() || media.FileName == "" || media.FileName == "processing" || media.FilePath == "" {
 			continue
 		}
 		src := "/media/" + strconv.FormatUint(media.Id, 10) + "/" + url.PathEscape(media.FileName)
@@ -483,18 +506,23 @@ func renderQuote(conn *gorm.DB, status *models.Status) string {
 func renderThread(conn *gorm.DB, status *models.Status) string {
 	var b strings.Builder
 	ancestors := walkAncestors(conn, status)
+	replies := walkDescendants(conn, status)
+	thread := append(append([]*models.Status{}, ancestors...), replies...)
+	if len(thread) > 0 {
+		models.AttachEditFlags(conn, thread)
+		_ = models.AttachQuotes(conn, thread)
+	}
 	if len(ancestors) > 0 {
 		b.WriteString("<section><h2>Earlier</h2>")
 		for _, item := range ancestors {
-			b.WriteString(renderOneStatus(conn, item, true, false))
+			b.WriteString(renderOneStatus(conn, item, true, false, true))
 		}
 		b.WriteString("</section>")
 	}
-	replies := walkDescendants(conn, status)
 	if len(replies) > 0 {
 		b.WriteString("<section><h2>Replies</h2>")
 		for _, item := range replies {
-			b.WriteString(renderOneStatus(conn, item, true, false))
+			b.WriteString(renderOneStatus(conn, item, true, false, true))
 		}
 		b.WriteString("</section>")
 	}
@@ -512,7 +540,25 @@ func injectEmojis(rendered string, emojis models.Emojis) string {
 		}
 		byCode[emoji.Shortcode] = emoji
 	}
-	return shortcodeRe.ReplaceAllStringFunc(rendered, func(tok string) string {
+	tokenizer := xhtml.NewTokenizer(strings.NewReader(rendered))
+	var b strings.Builder
+	for {
+		switch tokenizer.Next() {
+		case xhtml.ErrorToken:
+			if tokenizer.Err() == io.EOF {
+				return b.String()
+			}
+			return rendered
+		case xhtml.TextToken:
+			b.WriteString(replaceShortcodes(string(tokenizer.Raw()), byCode))
+		default:
+			b.Write(tokenizer.Raw())
+		}
+	}
+}
+
+func replaceShortcodes(text string, byCode map[string]*models.Emoji) string {
+	return shortcodeRe.ReplaceAllStringFunc(text, func(tok string) string {
 		code := strings.Trim(tok, ":")
 		emoji := byCode[code]
 		if emoji == nil {

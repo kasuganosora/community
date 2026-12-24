@@ -135,6 +135,8 @@ func TestIndexRemoteContentDoesNotChangeGuestResponses(t *testing.T) {
 	require.Equal(t, noneOff, noneOn)
 	require.Contains(t, noneOn, "Disallow: /@\n")
 	require.Contains(t, noneOn, "Disallow: /notes\n")
+	require.Contains(t, noneOn, "Disallow: /tags/\n")
+	require.Contains(t, noneOn, "Disallow: /archive/\n")
 }
 
 func TestRobotsTxtAdvertisesSitemap(t *testing.T) {

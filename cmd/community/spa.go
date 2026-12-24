@@ -177,12 +177,9 @@ func spaFallback(frontendDir string, indexHTML []byte) gin.HandlerFunc {
 		doc := seo.Resolve(conn, p)
 		c.Header("Vary", "User-Agent, Via")
 		if seo.IsArchiveOrgRequest(c.Request) {
-			page := seo.RenderSnapshot(conn, p, c.Request.URL.RawQuery)
-			if doc.Code == 200 && !doc.Meta.NoIndex {
-				c.Header("Cache-Control", "public, max-age=300")
-			} else {
-				c.Header("Cache-Control", "no-store")
-			}
+			var page string
+			doc, page = seo.FinalizeSnapshot(conn, doc, p, c.Request.URL.RawQuery)
+			c.Header("Cache-Control", seo.ArchiveHTMLCacheControl(doc, c.GetHeader("X-Archive-Preview") != ""))
 			c.Data(doc.Code, "text/html; charset=utf-8", []byte(page))
 			return
 		}

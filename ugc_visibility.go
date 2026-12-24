@@ -324,7 +324,7 @@ func RobotsTxt(c *gin.Context) {
 	var b strings.Builder
 	b.WriteString("User-agent: *\nDisallow: /admin\nDisallow: /settings\n")
 	if none {
-		b.WriteString("Disallow: /@\nDisallow: /notes\n")
+		b.WriteString("Disallow: /@\nDisallow: /notes\nDisallow: /tags/\nDisallow: /archive/\n")
 	}
 	for _, agent := range []string{"archive.org_bot", "ia_archiver"} {
 		b.WriteString("\nUser-agent: " + agent + "\n")
