@@ -594,7 +594,7 @@ func handleUpdateActivity(ctx context.Context, c *gin.Context, activity map[stri
 			updates["birthday"] = remoteBirthday(&profile)
 		}
 		if hasName && (validName || nameValue == nil) {
-			updates["display_name"] = name
+			updates["display_name"] = remoteDisplayName(name)
 		}
 
 		if hasSummary && (validSummary || summaryValue == nil) {

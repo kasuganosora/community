@@ -140,7 +140,7 @@ func TimeoutMiddleware(timeout time.Duration) gin.HandlerFunc {
 		defer cancel()
 
 		original := c.Writer
-		wrapper := &timeoutResponseWriter{ResponseWriter: original}
+		wrapper := &timeoutResponseWriter{ResponseWriter: original, header: cloneHeader(original.Header())}
 		c.Writer = wrapper
 		c.Request = c.Request.WithContext(ctx)
 
@@ -163,8 +163,10 @@ func TimeoutMiddleware(timeout time.Duration) gin.HandlerFunc {
 
 		select {
 		case <-finished:
+			wrapper.publishHeaders()
 			c.Writer = original
 		case p := <-panicChan:
+			wrapper.publishHeaders()
 			c.Writer = original
 			log.Error("panic in handler: %s", secretredact.Apply(fmt.Sprintf("%v\n%s", p.value, p.stack), secrets))
 			panic(p.value)
@@ -210,12 +212,18 @@ func TimeoutMiddleware(timeout time.Duration) gin.HandlerFunc {
 // timeoutResponseWriter is the c.Writer of the handler chain. Writes go
 // straight through until the timeout; expire then sends the 504 itself (if the
 // handler had not started answering) and turns every later write into a no-op.
+//
+// The handler always sees a private header map. The timeout / client-disconnect
+// path writes the real response without reading that map, so a handler that
+// still holds Header() cannot race a concurrent map iteration in secret
+// redaction or a concurrent header write from the 504 path.
 type timeoutResponseWriter struct {
 	gin.ResponseWriter
 
 	mu       sync.Mutex
 	timedOut bool
 	written  bool
+	header   http.Header
 	scratch  http.Header
 }
 
@@ -238,10 +246,10 @@ func (w *timeoutResponseWriter) expireWith(status int, body []byte) {
 	}
 	if body == nil {
 		// The client is gone, so nobody reads this answer. Only record the
-		// status (gin keeps it without touching the header map) and leave the
-		// headers alone: the handler may still be setting them through a map
-		// it fetched before the cancel, and writing them here too is a
-		// concurrent map write that kills the process.
+		// status and leave headers alone: the handler may still be mutating
+		// the private map it fetched before the cancel. Secret redaction
+		// iterates the real response headers on WriteHeader, so those real
+		// headers must stay untouched by the handler.
 		w.ResponseWriter.WriteHeader(status)
 
 		return
@@ -256,8 +264,55 @@ func (w *timeoutResponseWriter) expireWith(status int, body []byte) {
 	w.ResponseWriter.Flush()
 }
 
-// Header hands the handler a throw-away map once the real one belongs to the
-// finished response.
+func cloneHeader(src http.Header) http.Header {
+	dst := make(http.Header, len(src))
+	for key, values := range src {
+		copied := make([]string, len(values))
+		copy(copied, values)
+		dst[key] = copied
+	}
+	return dst
+}
+
+func (w *timeoutResponseWriter) handlerHeaderLocked() http.Header {
+	if w.header == nil {
+		w.header = http.Header{}
+	}
+	return w.header
+}
+
+func (w *timeoutResponseWriter) publishHeadersLocked() {
+	if w.header == nil {
+		return
+	}
+	dst := w.ResponseWriter.Header()
+	for key := range dst {
+		if _, ok := w.header[key]; !ok {
+			delete(dst, key)
+		}
+	}
+	for key, values := range w.header {
+		copied := make([]string, len(values))
+		copy(copied, values)
+		dst[key] = copied
+	}
+}
+
+// publishHeaders copies handler headers onto the real writer after the
+// handler goroutine has returned, so a response that only set headers is
+// not lost when gin writes the status line on the restored writer.
+func (w *timeoutResponseWriter) publishHeaders() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.timedOut {
+		return
+	}
+	w.publishHeadersLocked()
+}
+
+// Header hands the handler a private map so timeout handling can write the
+// real response headers without racing in-flight handler mutations. After
+// timeout the handler gets a throw-away scratch map.
 func (w *timeoutResponseWriter) Header() http.Header {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -269,7 +324,7 @@ func (w *timeoutResponseWriter) Header() http.Header {
 		return w.scratch
 	}
 
-	return w.ResponseWriter.Header()
+	return w.handlerHeaderLocked()
 }
 
 func (w *timeoutResponseWriter) Write(data []byte) (int, error) {
@@ -278,6 +333,7 @@ func (w *timeoutResponseWriter) Write(data []byte) (int, error) {
 	if w.timedOut {
 		return len(data), nil
 	}
+	w.publishHeadersLocked()
 	w.written = true
 
 	return w.ResponseWriter.Write(data)
@@ -293,6 +349,7 @@ func (w *timeoutResponseWriter) WriteHeader(code int) {
 	if w.timedOut {
 		return
 	}
+	w.publishHeadersLocked()
 	w.written = true
 	w.ResponseWriter.WriteHeader(code)
 }
@@ -303,6 +360,7 @@ func (w *timeoutResponseWriter) WriteHeaderNow() {
 	if w.timedOut {
 		return
 	}
+	w.publishHeadersLocked()
 	w.written = true
 	w.ResponseWriter.WriteHeaderNow()
 }
@@ -313,6 +371,7 @@ func (w *timeoutResponseWriter) Flush() {
 	if w.timedOut {
 		return
 	}
+	w.publishHeadersLocked()
 	w.written = true
 	w.ResponseWriter.Flush()
 }
