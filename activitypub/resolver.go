@@ -402,7 +402,7 @@ func createRemoteAccount(conn *gorm.DB, actor *Actor) (models.Account, error) {
 		Username:    username,
 		Domain:      &domain,
 		OriginId:    uri,
-		DisplayName: actor.Name,
+		DisplayName: remoteDisplayName(actor.Name),
 		Note:        htmlsafe.Sanitize(actor.Summary),
 		Locked:      actor.ManuallyApprovesFollowers,
 		Bot:         actor.Type == "Service", //nolint:goconst

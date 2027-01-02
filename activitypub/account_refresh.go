@@ -88,7 +88,7 @@ func applyActorProfile(tx *gorm.DB, account *models.Account, actor *Actor) error
 	}
 	now := time.Now()
 	updates := map[string]any{
-		"display_name": actor.Name,
+		"display_name": remoteDisplayName(actor.Name),
 		"note":         htmlsafe.Sanitize(actor.Summary),
 		"locked":       actor.ManuallyApprovesFollowers,
 		"bot":          actor.Type == "Service", //nolint:goconst

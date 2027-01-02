@@ -23,6 +23,8 @@ const (
 	maxRemoteProfileFields = 16
 	maxRemoteFieldName     = 255
 	maxRemoteFieldValue    = 2047
+	// maxRemoteDisplayNameRunes matches accounts.display_name varchar(128).
+	maxRemoteDisplayNameRunes = 128
 )
 
 // remoteProfileFields maps an actor's PropertyValue attachments (Mastodon,
@@ -80,6 +82,12 @@ func truncateRunes(s string, n int) string {
 		return s
 	}
 	return string([]rune(s)[:n])
+}
+
+// remoteDisplayName bounds a remote actor name to the accounts.display_name
+// column. Truncation is by Unicode rune so multi-byte characters are never split.
+func remoteDisplayName(name string) string {
+	return truncateRunes(name, maxRemoteDisplayNameRunes)
 }
 
 // applyRemoteProfileFields stores the actor's profile fields on the account.

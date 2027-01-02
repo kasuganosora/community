@@ -761,7 +761,9 @@ func (hs *HomeServer) backfillGeneratedRoomAvatars(ctx context.Context) {
 }
 
 func roomAvatarNoSender(roomID string) error {
-	log.Warn("generated room avatar skipped for %s: no eligible sender", roomID)
+	// Rooms without a joined local sender are a normal skip for the periodic
+	// scan; keep this off the warning stream so it cannot dominate logs.
+	log.Debug("generated room avatar skipped for %s: no eligible sender", roomID)
 	return errRoomAvatarNoSender
 }
 

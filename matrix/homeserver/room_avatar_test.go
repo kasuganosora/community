@@ -572,12 +572,16 @@ func TestPairAvatarSkipsWhenNobodyCanSend(t *testing.T) {
 	content["avatar_url"] = "mxc://example.org/carol-face"
 	_, me = hs.Event.SendRoomEvent(created.RoomID, carol, string(EventTypeRoomMember), nil, content, &carol)
 	require.Nil(t, me)
-	logs := captureRoomAvatarLogs(t)
+	infoLogs := captureRoomAvatarLogs(t)
 	err := hs.syncBridgeRoomAvatar(context.Background(), created.RoomID)
 	require.ErrorIs(t, err, errRoomAvatarNoSender)
-	require.Contains(t, logs.String(), created.RoomID)
-	require.Contains(t, logs.String(), "no eligible sender")
-	require.NotContains(t, logs.String(), "attempt already in progress")
+	require.NotContains(t, infoLogs.String(), "no eligible sender")
+	require.NotContains(t, infoLogs.String(), "attempt already in progress")
+	debugLogs := captureRoomAvatarLogsAt(t, logrus.DebugLevel)
+	err = hs.syncBridgeRoomAvatar(context.Background(), created.RoomID)
+	require.ErrorIs(t, err, errRoomAvatarNoSender)
+	require.Contains(t, debugLogs.String(), created.RoomID)
+	require.Contains(t, debugLogs.String(), "no eligible sender")
 	var count int64
 	require.NoError(t, db.GetDB().Model(&MatrixRoomState{}).Where("room_id = ? AND event_type = ?", created.RoomID, "m.room.avatar").Count(&count).Error)
 	require.Zero(t, count)
@@ -892,12 +896,17 @@ func insertMembershipPrefix(t *testing.T, rows int) {
 
 func captureRoomAvatarLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
+	return captureRoomAvatarLogsAt(t, logrus.InfoLevel)
+}
+
+func captureRoomAvatarLogsAt(t *testing.T, level logrus.Level) *bytes.Buffer {
+	t.Helper()
 	logger := log.GetLogObject()
 	var buf bytes.Buffer
 	previousOut := logger.Out
 	previousLevel := logger.GetLevel()
 	logger.SetOutput(&buf)
-	logger.SetLevel(logrus.InfoLevel)
+	logger.SetLevel(level)
 	t.Cleanup(func() {
 		logger.SetOutput(previousOut)
 		logger.SetLevel(previousLevel)

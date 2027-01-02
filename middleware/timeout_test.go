@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/kasuganosora/community/secretredact"
 	"github.com/stretchr/testify/require"
 )
 
@@ -16,6 +17,19 @@ func timeoutEngine(timeout time.Duration, h gin.HandlerFunc) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.Use(gin.Recovery(), TimeoutMiddleware(timeout))
+	r.POST("/inbox", h)
+	r.GET("/ok", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
+
+	return r
+}
+
+// timeoutEngineWithRedact matches production middleware order: secret
+// redaction wraps the writer first, then the timeout middleware. The 499
+// path records status through that wrapper, which scrubs response headers.
+func timeoutEngineWithRedact(timeout time.Duration, h gin.HandlerFunc) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(gin.Recovery(), secretredact.Middleware(), TimeoutMiddleware(timeout))
 	r.POST("/inbox", h)
 	r.GET("/ok", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
 
